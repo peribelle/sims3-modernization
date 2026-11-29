@@ -400,7 +400,12 @@ static u8 LaGateOp(DWORD what) {
 
 static void LaHub(int kind, const u8* lot, LONG gen, void*) {
     LaRow* r = ts3native_lanea.r;
-    if (g_laRdLot && (kind == LH_ADD || kind == LH_REMOVE)) M8LotEvent(gen);
+    if (kind == LH_ADD || kind == LH_REMOVE) {
+        if (g_laRdLot) M8LotEvent(gen);
+        u64 rdLotId = 0;
+        if (lot) __try { rdLotId = *(const u64*)(lot + 0x48); } __except (EXCEPTION_EXECUTE_HANDLER) { rdLotId = 0; }
+        RdOnLotEvent(rdLotId);
+    }
     LaGsSync();
     if (kind == LH_REMOVE) {
         u64 id = 0;
@@ -418,6 +423,7 @@ static void LaHub(int kind, const u8* lot, LONG gen, void*) {
         return;
     }
     if (kind != LH_WORLD_LOAD && kind != LH_WORLD_QUIT) return;  // adds: nothing to drop (ts3fixes DoorGen re-sends per lot)
+    RdOnWorldEvent();
     InterlockedExchange(&g_laAsWorld, 1);
     if (g_laRdLot) M8Log(kind == LH_WORLD_LOAD ? "world load" : "world quit");
     if (r[LA_GS].on) GsWorld();
@@ -474,10 +480,24 @@ static void ApplyLaneA(const wchar_t* ini) {
     g.mode = ts3native_lanea.r[LA_GS].on ? Clamp(GetPrivateProfileIntW(L"LaneA", L"GhostSweepLot", 0, ini), 0, 2) : 0;  // 1 count only, 2 remove
     g.verify = g.mode && GetPrivateProfileIntW(L"LaneA", L"GhostSweepLotVerify", 0, ini) != 0;
     g.nodesPerTick = Clamp(GetPrivateProfileIntW(L"LaneA", L"GhostSweepLotNodes", 2048, ini), 64, 65536);
+    // docs/872: [LaneA] ReplanDedupePerLot (0=off/Design A, 1=Design B) and ReplanFailBreaker (0=off, 1=shadow, 2=serve unseen-only)
+    const LONG rdPerLot = Clamp(GetPrivateProfileIntW(L"LaneA", L"ReplanDedupePerLot", 0, ini), 0, 1);
+    const LONG rdFb = Clamp(GetPrivateProfileIntW(L"LaneA", L"ReplanFailBreaker", 0, ini), 0, 2);
+    const LONG rdFbCooldown = Clamp(GetPrivateProfileIntW(L"LaneA", L"ReplanFailBreakerCooldownMs", RD_FB_COOLDOWN_MS, ini), 250, 30000);
+    const LONG rdFbWindow = Clamp(GetPrivateProfileIntW(L"LaneA", L"ReplanFailBreakerWindowMs", RD_FB_WINDOW_MS, ini), 500, 60000);
+    if (rdPerLot) any++, n += _snprintf_s(on + n, sizeof(on) - n, _TRUNCATE, "%srdPerLot", n ? " " : "");
+    if (rdFb) any++, n += _snprintf_s(on + n, sizeof(on) - n, _TRUNCATE, "%srdFailBreaker(%ld)", n ? " " : "", rdFb);
     if (!any) { Log("lane a consumers: off ([LaneA] all 0)"); return; }
     if (!ts3native_counters.lhReady) { Log("SKIP lane a consumers: lot hub not installed (lhReady 0), tables as today"); return; }
     if (!LotHubSubscribe(LaHub, NULL)) { Log("FAIL lane a consumers: lot hub subscriber table full"); return; }
     g_laRdLot = ts3native_lanea.r[LA_RDLOT].on;  // only with the hub: without lot events the rows keep today's rule
+    ts3native_replandedupe_ext.perLotMode = rdPerLot;
+    ts3native_replandedupe_ext.fbCooldownMs = rdFbCooldown;
+    ts3native_replandedupe_ext.fbWindowMs = rdFbWindow;
+    ts3native_replandedupe_ext.fbMode = rdFb;
+    if (rdPerLot || rdFb)
+        Log("OK   lane a replan dedupe ext: ReplanDedupePerLot=%ld, ReplanFailBreaker=%ld (cooldown %ld ms, window %ld ms; unseen-only, docs/872)",
+            rdPerLot, rdFb, rdFbCooldown, rdFbWindow);
     if (g.mode) {
         if (g_gsTickAdded || SimLoopAdd(GsTick, "lane a: ghost sweep per lot")) {
             if (!g_gsTickAdded) InterlockedIncrement(&g_simStateWant);

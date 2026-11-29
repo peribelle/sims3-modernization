@@ -24,6 +24,8 @@
 // runs and the plan runs anyway: rdWould / rdWouldSame / rdWouldDiff are the live check of that argument.
 // shortcut: 256 followers, 4 probes, the oldest evicted; a busy town with more replanning followers inside 1 s loses repeats.
 
+#include "replandedupe-core.h"
+
 static const int RD_N = 256;  // power of two
 struct RdEntry {
     DWORD lo, hi;
@@ -36,6 +38,9 @@ struct RdEntry {
     LONG us;
     bool fail;
     LONG lotGen;  // lhLotGen at the plan's end ([LaneA] ReplanDedupeLot, docs/321 §11.2)
+    int32_t rdGlobalGen;  // Design B: g_rdStamps.global at the plan's start (docs/872)
+    int32_t rdLotGen;     // Design B: g_rdStamps.lot[lotSlot] at the plan's start
+    uint32_t lotSlot;     // Design B: RdLotSlot64(lotId)
     u8 res[0x48];
 };
 struct RdKey {
@@ -44,8 +49,37 @@ struct RdKey {
     float pt[3];
     bool dyn;  // BlockedByPeople | BlockedByDynamicFootprints
     u8* route;
+    u64 lotId;
+    uint32_t lotSlot;
 };
 static RdEntry g_rdTab[RD_N];
+// docs/872: standalone counters export for [LaneA] ReplanDedupePerLot (Design B) and [LaneA] ReplanFailBreaker (unseen 2-strike
+// circuit breaker). Standalone so ts3native_counters offsets and TS3NATIVE_VERSION stay untouched.
+struct Ts3nReplanDedupeExt {
+    LONG version;
+    volatile LONG perLotMode;        // [LaneA] ReplanDedupePerLot: 0 = Design A (lhLotGen), 1 = Design B (256-slot lot table)
+    volatile LONG perLotHits;        // Design B checks that kept a cached row valid
+    volatile LONG perLotSaved;       // of perLotHits: global lhLotGen had moved (Design A would have dropped), per-lot kept it
+    volatile LONG perLotStaleLot;    // Design B refusals from the row's own lot slot stamp moving
+    volatile LONG perLotStaleGlobal; // Design B refusals from the global/world stamp moving
+    volatile LONG lotBumps;          // lot-specific stamp bumps (LH_ADD / LH_REMOVE with known lot id)
+    volatile LONG globalBumps;       // global stamp bumps (world load/quit or unknown lot id)
+    volatile LONG fbMode;            // [LaneA] ReplanFailBreaker: 0 = off, 1 = shadow observe, 2 = serve unseen-only fast-fail
+    volatile LONG fbCooldownMs;      // open cooldown (ms, default 2500)
+    volatile LONG fbWindowMs;        // consecutive-failure strike window (ms, default 5000)
+    volatile LONG fbTripped;         // closed -> open transitions on 2nd consecutive failure
+    volatile LONG fbWould;           // non-exempt retries that met an open breaker
+    volatile LONG fbAgree;           // shadow (mode 1): vanilla plan also failed
+    volatile LONG fbDisagree;        // shadow (mode 1): vanilla plan succeeded
+    volatile LONG fbServed;          // serve (mode 2): fast-failed without running vanilla plan
+    volatile LONG fbExempt;          // retries that met an open breaker but were household/selected/unknown/seen (NEVER fast-failed)
+    volatile LONG fbResetGen;        // breaker entries cleared by a lot or global stamp bump
+    volatile LONG fbResetSuccess;    // breaker entries cleared by a succeeding plan
+};
+extern "C" __declspec(dllexport) Ts3nReplanDedupeExt ts3native_replandedupe_ext = {
+    1, 0, 0, 0, 0, 0, 0, 0, 0, RD_FB_COOLDOWN_MS, RD_FB_WINDOW_MS, 0, 0, 0, 0, 0, 0, 0, 0};
+static RdLotStamps g_rdStamps;
+static RdFailBreaker g_rdFb;
 // [LaneA] ReplanDedupeLot (docs/321 §11.2, lanea.cpp sets it, default 0): a row is served only while no lot event (add, remove,
 // world) came since its plan ended (lhLotGen unchanged; any thread reads the interlocked counter, docs/321 §8.2). Refusing = the
 // plan runs as without the dedupe. Counters in ts3native_lanea row rdLot: drops = refusals, notLive = refusals while the game
@@ -57,18 +91,61 @@ static volatile LONG g_laRdLotDrops, g_laRdLotNotLive;
 // window and was refused only for a lot event since its plan: the most dropping only that lot's rows (B) could serve).
 // m8LotDrops / m8RowsDropped (lanea.cpp LaHub): lot events that refused live failed rows, and how many.
 static volatile LONG g_m8Hits, g_m8Misses;
-// design A: a row that passed every other check is refused when a lot event came since its plan (the plan runs: vanilla answer)
+static SRWLOCK g_rdLock = SRWLOCK_INIT;
+// lanea.cpp LaHub -> per-lot / global stamp bumps (docs/872)
+static void RdOnLotEvent(u64 lotId) {
+    Ts3nReplanDedupeExt& ext = ts3native_replandedupe_ext;
+    if (!ext.perLotMode && !ext.fbMode) return;
+    if (lotId) {
+        InterlockedIncrement((volatile LONG*)RdLotStampPtr(&g_rdStamps, lotId));
+        InterlockedIncrement(&ext.lotBumps);
+    } else {
+        InterlockedIncrement((volatile LONG*)&g_rdStamps.global);
+        InterlockedIncrement(&ext.globalBumps);
+    }
+}
+static void RdOnWorldEvent() {
+    Ts3nReplanDedupeExt& ext = ts3native_replandedupe_ext;
+    if (ext.perLotMode || ext.fbMode) {
+        InterlockedIncrement((volatile LONG*)&g_rdStamps.global);
+        InterlockedIncrement(&ext.globalBumps);
+    }
+    if (ext.fbMode) {
+        AcquireSRWLockExclusive(&g_rdLock);
+        memset(&g_rdFb, 0, sizeof(g_rdFb));
+        ReleaseSRWLockExclusive(&g_rdLock);
+    }
+}
+// design A (perLotMode=0): a row that passed every other check is refused when any lot event came since its plan
+// design B (perLotMode=1, docs/872): stale only when globalGen or the row's own lotSlot stamp moved
 static bool RdLotStale(const RdEntry& prev) {
+    Ts3nReplanDedupeExt& ext = ts3native_replandedupe_ext;
+    if (ext.perLotMode) {
+        if (!ts3native_counters.lhReady) return false;
+        if (RdLotGenStale(&g_rdStamps, prev.rdGlobalGen, prev.rdLotGen, prev.lotSlot)) {
+            InterlockedIncrement(prev.rdGlobalGen != g_rdStamps.global ? &ext.perLotStaleGlobal : &ext.perLotStaleLot);
+            if (g_laRdLot) {
+                InterlockedIncrement(&g_laRdLotDrops);
+                if (!SimLiveNow()) InterlockedIncrement(&g_laRdLotNotLive);
+            }
+            return true;
+        }
+        InterlockedIncrement(&ext.perLotHits);
+        if (prev.lotGen != ts3native_counters.lhLotGen) InterlockedIncrement(&ext.perLotSaved);
+        return false;
+    }
     if (!g_laRdLot || !ts3native_counters.lhReady || prev.lotGen == ts3native_counters.lhLotGen) return false;
     InterlockedIncrement(&g_laRdLotDrops);  // m8WouldHit
     if (!SimLiveNow()) InterlockedIncrement(&g_laRdLotNotLive);
     return true;
 }
-static SRWLOCK g_rdLock = SRWLOCK_INIT;
 static void* g_rdOrig[4];  // own detours' trampolines ([1] Replan, [3] ReplanFromPosition) when A10 does not hook the kind
 // Route_GetFollowerPosition 0x752480: thiscall(route; pos16*, dir16*, ids*), ret 0xC; 1 = ok, 5 = no follower [verified]
 typedef DWORD(__fastcall* RdFollowerPosFn)(void* route, void* edx, float* pos16, float* dir16, DWORD* ids);
 static RdFollowerPosFn g_rdFollowerPos = (RdFollowerPosFn)(uintptr_t)TS3A(0x00752480);
+// World_LotLookup 0xC68990: thiscall(WM; x, z), ret 8, returns Lot* (read-only when WM+0x1CC == 0, docs/100 §14.2) [verified]
+typedef u8*(__fastcall* RdLotAtFn)(u8* wm, void* edx, float x, float z);
+static RdLotAtFn g_rdLotAt = (RdLotAtFn)(uintptr_t)TS3A(0x00C68990);
 static const ULONGLONG kRdWinMs[3] = {250, 500, 1000};
 static const ULONGLONG kRdServeMs = 500;  // docs/151 D7
 static const float kRdStartM = 0.1f;
@@ -96,7 +173,22 @@ static u64 RdState(const u8* route) {
     return s;
 }
 
+static u64 RdResolveLot(const float* pt) {
+    if (!g_rgLock || !g_rdLotAt) return 0;
+    __try {
+        const u8* world = (const u8*)g_rgLock - 0x918;
+        u8* wm = *(u8* const*)(world + 0x964);
+        if (!wm || wm[0x1CC]) return 0;  // lot index dirty: never trigger a rebuild here
+        const u8* lot = g_rdLotAt(wm, NULL, pt[0], pt[2]);
+        return lot ? *(const u64*)(lot + 0x48) : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 static bool RdMakeKey(int kind, DWORD handle, const float* pt, RdKey* key) {
+    key->lotId = 0;
+    key->lotSlot = 0;
     __try {
         const u8* rm = *g_orRmSlot;
         u8* route = rm ? g_orRoute(rm, NULL, handle) : NULL;
@@ -127,6 +219,10 @@ static bool RdMakeKey(int kind, DWORD handle, const float* pt, RdKey* key) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+    if (ts3native_replandedupe_ext.perLotMode || ts3native_replandedupe_ext.fbMode) {
+        key->lotId = RdResolveLot(key->pt);
+        key->lotSlot = RdLotSlot64(key->lotId);
+    }
     return true;
 }
 
@@ -148,8 +244,15 @@ typedef u8* (*RdInner)(int kind, u8* out, DWORD handle, const float* pt);
 // Route_PlanCommon plans Plan from the follower like Replan, docs/93 §4; fmWouldSame / fmWouldDiff in observe mode check it],
 // and no +0x1F4 bump (only the two replan ICs write it, docs/101 §5)
 static bool KdKnownUnseen(DWORD handle);  // plandeadline.cpp
+// Strict household exemption for ReplanFailBreaker (docs/872): ONLY known unseen (scope == 2) may be fast-failed.
+// Household (1), selected (1), unknown (0), and seen NPC (3) are ALWAYS exempt (never lifted by HouseholdToo).
+static bool RdFbIsExempt(DWORD handle) {
+    const LONG sc = t_hcScope ? t_hcScope : KdScopePeek(handle);
+    return sc != 2;
+}
 static u8* RdRun(int kind, u8* out, DWORD handle, const float* pt, RdInner inner) {
     Ts3nCounters& k = ts3native_counters;
+    Ts3nReplanDedupeExt& ext = ts3native_replandedupe_ext;
     const bool fm = kind == 0;
     const int ic = kind == 1 ? 0 : 1;
     LONG* const calls = fm ? &k.fmCalls : &k.rdCalls[ic];
@@ -197,17 +300,57 @@ static u8* RdRun(int kind, u8* out, DWORD handle, const float* pt, RdInner inner
         if (g_laRdLot) InterlockedIncrement(&g_m8Hits);
         return out;  // the entry keeps the real plan's end: the window never extends past 500 ms from a plan
     }
+    // docs/872: [LaneA] ReplanFailBreaker (0=off, 1=shadow observe, 2=serve unseen-only 2-strike fast-fail cooldown)
+    const LONG fbMode = ext.fbMode;
+    const RdFbKey fbKey = {key.lo, key.hi, key.goal, key.lotSlot};
+    bool fbWouldHit = false;
+    if (keyed && fbMode) {
+        u8 fbRes[RD_FB_RES_BYTES];
+        const int hhExempt = RdFbIsExempt(handle) ? 1 : 0;
+        AcquireSRWLockExclusive(&g_rdLock);
+        const int fbSt = RdFbCheck(&g_rdFb, &fbKey, &g_rdStamps, now, hhExempt, fbRes);
+        ReleaseSRWLockExclusive(&g_rdLock);
+        if (fbSt == RD_FB_STALE_RESET) InterlockedIncrement(&ext.fbResetGen);
+        else if (fbSt == RD_FB_EXEMPT) InterlockedIncrement(&ext.fbExempt);
+        else if (fbSt == RD_FB_OPEN) {
+            InterlockedIncrement(&ext.fbWould);
+            if (fbMode == 2) {
+                if (!fm) __try { *(DWORD*)(key.route + 0x1F4) += 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                memcpy(out, fbRes, sizeof(fbRes));
+                InterlockedIncrement(calls);
+                InterlockedIncrement(&ext.fbServed);
+                return out;
+            }
+            fbWouldHit = true;  // shadow mode (1): let vanilla plan run and record agree/disagree
+        }
+    }
     const LONG lotGen1 = ts3native_counters.lhLotGen;  // before the plan: a lot event during it refuses the row later
+    RdLotGen rdGen1 = {};
+    if ((ext.perLotMode || fbMode) && keyed) rdGen1 = RdLotGenOf(&g_rdStamps, key.lotId);
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     u8* r = inner(kind, out, handle, pt);
     const LONG us = UsSince(t0);
     InterlockedIncrement(calls);
     if (!fm) InterlockedExchangeAdd(&k.rdUs[ic], us);
-    const bool fail = *(const DWORD*)out != 1;
+    const DWORD resType = *(const DWORD*)out;
+    const bool fail = resType != 1;
     if (fail) InterlockedIncrement(fm ? &k.fmFails : &k.rdFails[ic]);
     if (!keyed) return r;
     if (g_laRdLot) InterlockedIncrement(&g_m8Misses);  // a keyed lookup the table did not answer
+    if (fbMode) {
+        if (fbWouldHit) InterlockedIncrement(fail ? &ext.fbAgree : &ext.fbDisagree);
+        AcquireSRWLockExclusive(&g_rdLock);
+        if (!fail) {
+            if (RdFbClear(&g_rdFb, &fbKey)) InterlockedIncrement(&ext.fbResetSuccess);
+        } else if (resType != 18) {  // never trip on FailedBecauseDestinationPortalLocked (LockedDoorsDuringPlan side effect)
+            const uint64_t winMs = (uint64_t)(ext.fbWindowMs > 0 ? ext.fbWindowMs : RD_FB_WINDOW_MS);
+            const uint64_t cdMs = (uint64_t)(ext.fbCooldownMs > 0 ? ext.fbCooldownMs : RD_FB_COOLDOWN_MS);
+            if (RdFbRecord(&g_rdFb, &fbKey, &rdGen1, GetTickCount64(), 1, out, winMs, cdMs) == 1)
+                InterlockedIncrement(&ext.fbTripped);
+        }
+        ReleaseSRWLockExclusive(&g_rdLock);
+    }
     if (rep) {
         const bool same = memcmp(out, prev.res, 0x44) == 0;  // +0x44 is stale stack (docs/93 §2)
         const int cls = same ? (fail ? 0 : 1) : 2;
@@ -229,11 +372,13 @@ static u8* RdRun(int kind, u8* out, DWORD handle, const float* pt, RdInner inner
     memcpy(e.pt, key.pt, sizeof(e.pt));
     e.ms = GetTickCount64();
     e.ver = ver1, e.sver = sver1, e.lock = g_rgLock, e.us = us, e.fail = fail, e.lotGen = lotGen1;
+    e.rdGlobalGen = rdGen1.global, e.rdLotGen = rdGen1.lot, e.lotSlot = rdGen1.slot;
     memcpy(e.res, out, sizeof(e.res));
     ReleaseSRWLockExclusive(&g_rdLock);
     return r;
 }
 
+#ifndef REPLANDEDUPE_HOST_TEST
 static u8* RdCallOrig(int kind, u8* out, DWORD handle, const float* pt) {
     if (kind == 1) return ((IcPlanFn)g_rdOrig[1])(out, handle);
     return ((IcPointFn)g_rdOrig[3])(out, handle, pt[0], pt[1], pt[2]);
@@ -264,3 +409,4 @@ static void InstallReplanDedupe(const wchar_t* ini) {
         "[RouteSnap] counters (turned on for this section)",
         (k.rdReady & 3) == 3 ? "OK  " : g_rdOn ? "PART" : "SKIP", k.rdReady, k.rdMode);
 }
+#endif
