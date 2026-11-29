@@ -19,26 +19,28 @@ This change adds two opt-in, default-off extensions piggybacking strictly on the
 
 Zero Windows or game headers; shared verbatim by `replandedupe.cpp`, `selftest.cpp`, and the 32-bit Linux freestanding host test `replandedupe-host-test.cpp`.
 
-- **`RdLotStamps`:** `{ int32_t global; int32_t lot[256]; }`, indexed by FNV-1a mixed `lotId & 255` (same pattern as `DsStamps.lot[256]` in `doorshare-core.h`).
+- **`RdLotStamps`:** `{ int32_t global; int32_t lot[256]; }`, indexed by FNV-1a mixed `lotId & 255` (same pattern as `DsStamps.lot[256]` in `doorshare-core.h`), with volatile reads (`RdReadStamp`) across threads.
   - A lot-specific event (`LH_ADD` / `LH_REMOVE` with `lotId != 0`) bumps only `lot[slot]`.
   - A world event (`LH_WORLD_LOAD` / `LH_WORLD_QUIT`) or unknown-lot event (`lotId == 0`) bumps `global`.
-  - A cached row is stale only if `row.rdGlobalGen != stamps.global || row.rdLotGen != stamps.lot[row.lotSlot]`.
+  - `RdLotGenStale` returns `0` (fresh), `1` (global stamp moved), or `2` (row's own lot slot stamp moved) in a single pass.
   - Hash collisions (1/256) cause conservative extra invalidation, never stale answers.
 - **`RdFailBreaker`:** Fixed-size 256-entry (64 sets × 4 ways, LRU eviction by `lastFailMs`) table keyed by `(simLo, simHi, goalHash, lotSlot)`.
-  - Tracks consecutive failed plans within `fbWindowMs` (default `5000 ms`) under unchanged `(globalGen, lotGen)`.
-  - On the 2nd consecutive failure (`RD_FB_STRIKES = 2`), opens a cooldown of `fbCooldownMs` (default `2500 ms`) and stores the 0x48-byte `RouteResult`.
-  - Any lot-slot or global generation bump (`RD_FB_STALE_RESET`) or any succeeding plan immediately clears the entry.
+  - Tracks consecutive failed plans within `fbWindowMs` (default `5000 ms`) under unchanged `(globalGen, lotGen, sver)` for non-exempt (unseen) Sims only.
+  - On the 2nd consecutive failure (`RD_FB_STRIKES = 2`), opens a cooldown of `fbCooldownMs` (default `2500 ms`) and stores the 0x48-byte `RouteResult` plus the pre-plan static routing version `sver`.
+  - Any lot-slot bump, global bump, or static routing write (`sver` change, e.g., Build-Buy / door unlock) immediately clears the entry (`RD_FB_STALE_RESET`), as does any succeeding plan (`fbResetSuccess`).
   - Result type `18` (`FailedBecauseDestinationPortalLocked`) never trips the breaker (preserves `LockedDoorsDuringPlan` side-effect safety).
-  - Once `nowMs >= openUntilMs`, the entry clears and requires 2 fresh failures to trip again.
+  - Once `nowMs >= openUntilMs`, the entry clears and requires 2 fresh failures to trip again; shadow-mode hits never extend `openUntilMs`.
 
 ### 2.2 Lot Resolution & Hooks
 
 - `RdResolveLot` resolves `(pt[0], pt[2])` via `World_LotLookup 0xC68990` only when `perLotMode != 0 || fbMode != 0`, `wm != NULL`, and the lot-index dirty byte `wm[0x1CC] == 0` (read-only path, docs/100 §14.2), inside its own `__try`.
 - `lanea.cpp` `LaHub` passes `*(const u64*)(lot + 0x48)` into `RdOnLotEvent(id)` on `LH_ADD` / `LH_REMOVE`, and calls `RdOnWorldEvent()` on `LH_WORLD_LOAD` / `LH_WORLD_QUIT` (which bumps `global` and clears `g_rdFb`).
 
-### 2.3 Strict Household Exemption
+### 2.3 Strict Household Exemption & Safety Gates
 
-`RdFbIsExempt(handle)` checks `t_hcScope ? t_hcScope : KdScopePeek(handle)` and returns `true` for every scope except `2` (known unseen). Household (`1`), selected (`1`), unknown (`0`), and seen NPC (`3`) routes are **never** fast-failed by `ReplanFailBreaker` (and `HouseholdToo` does not lift it).
+- `RdFbIsExempt(handle)` checks `t_hcJob ? t_hcScope : (t_hcScope ? t_hcScope : KdScopePeek(handle))` and returns `true` for every scope except `2` (known unseen). On the worker thread (`t_hcJob != 0`), it never reads sim-thread `KdScopePeek`. Household (`1`), selected (`1`), unknown (`0`), and seen NPC (`3`) routes are **never** fast-failed or recorded into `g_rdFb` (and `HouseholdToo` does not lift it).
+- `RdRun` gates the circuit breaker on `verOk && !g_p4On && g_rgLock && RtQuietWorld(g_rgLock)` (never skipping when lot updates are pending, world version is unavailable, or P4 is active), and verifies `RdRoutePostFailSafe(key.route)` (empty path list at `+0xE0` and `+0xF0 == 0xFFFFFFFF`) before skipping `Route_PlanCommon` (or counting `fbWould`).
+- `ApplyLaneA` skips activating `ReplanDedupePerLot` / `ReplanFailBreaker` and logs `SKIP ... RdRun inactive` if neither `[RouteAsync] ReplanDedupe` (`g_rdOn`) nor `[RouteAsync] FailMemo` (`g_fmOn`) is active.
 
 ### 2.4 Shadow vs Serve Mode
 

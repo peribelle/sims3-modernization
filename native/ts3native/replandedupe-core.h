@@ -64,17 +64,23 @@ static inline void RdLotBumpGlobal(RdLotStamps* s) {
     s->global++;
 }
 
+static inline int32_t RdReadStamp(const int32_t* p) {
+    return *(const volatile int32_t*)p;
+}
+
 static inline RdLotGen RdLotGenOf(const RdLotStamps* s, uint64_t lotId) {
     RdLotGen g;
-    g.global = s->global;
+    g.global = RdReadStamp(&s->global);
     g.slot = RdLotSlot64(lotId);
-    g.lot = s->lot[g.slot];
+    g.lot = RdReadStamp(&s->lot[g.slot]);
     return g;
 }
 
-// Stale only if the global stamp moved or the row's own lot slot stamp moved.
+// Returns 0 = fresh, 1 = global stamp moved, 2 = row's own lot slot stamp moved.
 static inline int RdLotGenStale(const RdLotStamps* s, int32_t globalGen, int32_t lotGen, uint32_t lotSlot) {
-    return globalGen != s->global || lotGen != s->lot[lotSlot & (RD_LOTS - 1)];
+    if (globalGen != RdReadStamp(&s->global)) return 1;
+    if (lotGen != RdReadStamp(&s->lot[lotSlot & (RD_LOTS - 1)])) return 2;
+    return 0;
 }
 
 // --- Unseen Failed-Plan Circuit Breaker (RdFailBreaker) ---
@@ -92,6 +98,7 @@ struct RdFbEntry {
     uint32_t lotSlot;
     int32_t globalGen;
     int32_t lotGen;
+    uint32_t sver;
     uint64_t firstFailMs;
     uint64_t lastFailMs;
     uint64_t openUntilMs;
@@ -148,11 +155,12 @@ static inline void RdFbCopyBytes(uint8_t* dst, const uint8_t* src, int n) {
 
 // Check whether the circuit breaker is open for key k at nowMs.
 // hhExempt != 0 (household, selected, unknown, or seen scope): NEVER returns RD_FB_OPEN.
-static inline int RdFbCheck(RdFailBreaker* fb, const RdFbKey* k, const RdLotStamps* stamps, uint64_t nowMs, int hhExempt,
-                            uint8_t* outRes) {
+// Any lot/global stamp bump or static routing version (sver) change resets the entry immediately.
+static inline int RdFbCheck(RdFailBreaker* fb, const RdFbKey* k, const RdLotStamps* stamps, uint32_t sver, uint64_t nowMs,
+                            int hhExempt, uint8_t* outRes) {
     RdFbEntry* e = RdFbFind(fb, k);
     if (!e) return RD_FB_PASS;
-    if (RdLotGenStale(stamps, e->globalGen, e->lotGen, e->lotSlot)) {
+    if (RdLotGenStale(stamps, e->globalGen, e->lotGen, e->lotSlot) || e->sver != sver) {
         RdFbClearEntry(e);
         return RD_FB_STALE_RESET;
     }
@@ -167,10 +175,10 @@ static inline int RdFbCheck(RdFailBreaker* fb, const RdFbKey* k, const RdLotStam
 }
 
 // Record a completed plan outcome.
-// genBefore: stamps snapshotted before the plan ran (a lot event during the plan invalidates the entry on next check).
-// Returns: 0 = not tripped / cleared, 1 = newly tripped (closed -> open), 2 = already open (refreshed).
-static inline int RdFbRecord(RdFailBreaker* fb, const RdFbKey* k, const RdLotGen* genBefore, uint64_t nowMs, int failed,
-                             const uint8_t* resBytes, uint64_t windowMs, uint64_t cooldownMs) {
+// genBefore / sver: stamps snapshotted before the plan ran (a lot or static routing change during the plan invalidates on next check).
+// Returns: 0 = not tripped / cleared, 1 = newly tripped (closed -> open), 2 = already open (not extended).
+static inline int RdFbRecord(RdFailBreaker* fb, const RdFbKey* k, const RdLotGen* genBefore, uint32_t sver, uint64_t nowMs,
+                             int failed, const uint8_t* resBytes, uint64_t windowMs, uint64_t cooldownMs) {
     if (!failed) {
         RdFbClear(fb, k);
         return 0;
@@ -192,6 +200,7 @@ static inline int RdFbRecord(RdFailBreaker* fb, const RdFbKey* k, const RdLotGen
         e->lotSlot = k->lotSlot;
         e->globalGen = genBefore->global;
         e->lotGen = genBefore->lot;
+        e->sver = sver;
         e->firstFailMs = nowMs;
         e->lastFailMs = nowMs;
         e->openUntilMs = 0;
@@ -199,9 +208,11 @@ static inline int RdFbRecord(RdFailBreaker* fb, const RdFbKey* k, const RdLotGen
         if (resBytes) RdFbCopyBytes(e->lastRes, resBytes, RD_FB_RES_BYTES);
         return 0;
     }
-    if (e->globalGen != genBefore->global || e->lotGen != genBefore->lot || nowMs < e->firstFailMs || nowMs - e->firstFailMs > windowMs) {
+    if (e->globalGen != genBefore->global || e->lotGen != genBefore->lot || e->sver != sver || nowMs < e->firstFailMs ||
+        nowMs - e->firstFailMs > windowMs) {
         e->globalGen = genBefore->global;
         e->lotGen = genBefore->lot;
+        e->sver = sver;
         e->firstFailMs = nowMs;
         e->lastFailMs = nowMs;
         e->openUntilMs = 0;
@@ -212,7 +223,7 @@ static inline int RdFbRecord(RdFailBreaker* fb, const RdFbKey* k, const RdLotGen
     const int wasOpen = e->openUntilMs != 0;
     e->failCount++;
     e->lastFailMs = nowMs;
-    if (e->failCount >= RD_FB_STRIKES) e->openUntilMs = nowMs + cooldownMs;
+    if (e->failCount >= RD_FB_STRIKES && !wasOpen) e->openUntilMs = nowMs + cooldownMs;
     if (resBytes) RdFbCopyBytes(e->lastRes, resBytes, RD_FB_RES_BYTES);
     return e->openUntilMs ? (wasOpen ? 2 : 1) : 0;
 }

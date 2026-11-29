@@ -67,7 +67,6 @@ static long Sys(long nr, long a, long b, long c) {
 }
 #define assert(x) do { if (!(x)) Fail(__LINE__); } while (0)
 static int printf(const char*, ...) { return 0; }
-static void Log(const char*, ...) {}
 
 static LONG InterlockedIncrement(volatile LONG* p) { return ++*p; }
 static LONG InterlockedOr(volatile LONG* p, LONG v) { const LONG o = *p; *p = o | v; return o; }
@@ -122,7 +121,7 @@ struct Ts3nCounters {
     LONG fmServed;
     LONG fmServedUs;
 };
-static Ts3nCounters ts3native_counters = {912};
+static Ts3nCounters ts3native_counters = {};
 
 static u64 Fnv(u64 h, DWORD v) { return (h ^ v) * 1099511628211ull; }
 static u64 PrVec(u64 s, const u8* base, DWORD off, DWORD) {
@@ -150,6 +149,7 @@ static bool RtQuietWorld(const void* lock) {
 static bool SimLiveNow() { return true; }
 static void CapFull(int) {}
 
+static LONG t_hcJob = 0;
 static LONG t_hcScope = 0;
 static DWORD g_kdScopeH = 0;
 static LONG g_kdScope = 0;
@@ -210,10 +210,25 @@ static void TestHostCooldownExpiry() {
     g_hostMs = 203000;
     RdRun(3, out, 0x25000001, pt, RdtIc);  // expired -> runs vanilla plan again!
     assert(g_rdtPlans == p0 + 3 && ext.fbServed == serv0 + 1);
+    // Shadow mode (fbMode = 1) must NOT extend openUntilMs on repeated shadow hits
+    memset(&g_rdFb, 0, sizeof(g_rdFb));
+    ext.fbMode = 1;
+    const LONG w0 = ext.fbWould, ag0 = ext.fbAgree;
+    g_hostMs = 300000;
+    RdRun(3, out, 0x25000001, pt, RdtIc);  // strike 1
+    g_hostMs = 300500;
+    RdRun(3, out, 0x25000001, pt, RdtIc);  // strike 2 -> opens until 303000
+    g_hostMs = 302000;
+    RdRun(3, out, 0x25000001, pt, RdtIc);  // shadow hit (fbWould++, fbAgree++); MUST NOT extend to 304500!
+    assert(ext.fbWould == w0 + 1 && ext.fbAgree == ag0 + 1);
+    g_hostMs = 303000;
+    RdRun(3, out, 0x25000001, pt, RdtIc);  // original cooldown expired -> NOT a shadow hit
+    assert(ext.fbWould == w0 + 1 && ext.fbAgree == ag0 + 1);
     KdScopeClear(0x25000001);
 }
 
 extern "C" [[noreturn]] __attribute__((force_align_arg_pointer)) void _start() {
+    ts3native_counters.version = 912;
     TestReplanDedupe();
     TestHostCooldownExpiry();
     Exit(0);

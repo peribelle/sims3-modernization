@@ -122,8 +122,9 @@ static bool RdLotStale(const RdEntry& prev) {
     Ts3nReplanDedupeExt& ext = ts3native_replandedupe_ext;
     if (ext.perLotMode) {
         if (!ts3native_counters.lhReady) return false;
-        if (RdLotGenStale(&g_rdStamps, prev.rdGlobalGen, prev.rdLotGen, prev.lotSlot)) {
-            InterlockedIncrement(prev.rdGlobalGen != g_rdStamps.global ? &ext.perLotStaleGlobal : &ext.perLotStaleLot);
+        const int stale = RdLotGenStale(&g_rdStamps, prev.rdGlobalGen, prev.rdLotGen, prev.lotSlot);
+        if (stale) {
+            InterlockedIncrement(stale == 1 ? &ext.perLotStaleGlobal : &ext.perLotStaleLot);
             if (g_laRdLot) {
                 InterlockedIncrement(&g_laRdLotDrops);
                 if (!SimLiveNow()) InterlockedIncrement(&g_laRdLotNotLive);
@@ -246,9 +247,20 @@ typedef u8* (*RdInner)(int kind, u8* out, DWORD handle, const float* pt);
 static bool KdKnownUnseen(DWORD handle);  // plandeadline.cpp
 // Strict household exemption for ReplanFailBreaker (docs/872): ONLY known unseen (scope == 2) may be fast-failed.
 // Household (1), selected (1), unknown (0), and seen NPC (3) are ALWAYS exempt (never lifted by HouseholdToo).
+// On the worker thread (t_hcJob != 0), NEVER touch KdScopePeek (sim-thread state): use t_hcScope directly.
 static bool RdFbIsExempt(DWORD handle) {
-    const LONG sc = t_hcScope ? t_hcScope : KdScopePeek(handle);
+    const LONG sc = t_hcJob ? t_hcScope : (t_hcScope ? t_hcScope : KdScopePeek(handle));
     return sc != 2;
+}
+// Safe post-failure Route check before ReplanFailBreaker skips Route_PlanCommon:
+// empty path list (+0xE0 self-linked) and invalid current path index (+0xF0 == 0xFFFFFFFF).
+static bool RdRoutePostFailSafe(const u8* route) {
+    if (!route) return false;
+    __try {
+        return *(const u8* const*)(route + 0xE0) == route + 0xE0 && *(const DWORD*)(route + 0xF0) == 0xFFFFFFFFu;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 static u8* RdRun(int kind, u8* out, DWORD handle, const float* pt, RdInner inner) {
     Ts3nCounters& k = ts3native_counters;
@@ -257,7 +269,7 @@ static u8* RdRun(int kind, u8* out, DWORD handle, const float* pt, RdInner inner
     const int ic = kind == 1 ? 0 : 1;
     LONG* const calls = fm ? &k.fmCalls : &k.rdCalls[ic];
     LONG* const inval = fm ? k.fmInval : k.rdInval;
-    RdKey key;
+    RdKey key = {};
     const bool keyed = RdMakeKey(kind, handle, pt, &key);
     if (!keyed) InterlockedIncrement(fm ? &k.fmNoKey : &k.rdNoKey);
     DWORD ver0, sver0;
@@ -302,17 +314,23 @@ static u8* RdRun(int kind, u8* out, DWORD handle, const float* pt, RdInner inner
     }
     // docs/872: [LaneA] ReplanFailBreaker (0=off, 1=shadow observe, 2=serve unseen-only 2-strike fast-fail cooldown)
     const LONG fbMode = ext.fbMode;
-    const RdFbKey fbKey = {key.lo, key.hi, key.goal, key.lotSlot};
+    RdFbKey fbKey = {};
+    if (keyed) {
+        fbKey.simLo = key.lo;
+        fbKey.simHi = key.hi;
+        fbKey.goalHash = key.goal;
+        fbKey.lotSlot = key.lotSlot;
+    }
+    const int fbExempt = (keyed && fbMode) ? (RdFbIsExempt(handle) ? 1 : 0) : 1;
     bool fbWouldHit = false;
-    if (keyed && fbMode) {
+    if (keyed && fbMode && verOk && !g_p4On && g_rgLock && RtQuietWorld(g_rgLock)) {
         u8 fbRes[RD_FB_RES_BYTES];
-        const int hhExempt = RdFbIsExempt(handle) ? 1 : 0;
         AcquireSRWLockExclusive(&g_rdLock);
-        const int fbSt = RdFbCheck(&g_rdFb, &fbKey, &g_rdStamps, now, hhExempt, fbRes);
+        const int fbSt = RdFbCheck(&g_rdFb, &fbKey, &g_rdStamps, (uint32_t)sver0, now, fbExempt, fbRes);
         ReleaseSRWLockExclusive(&g_rdLock);
         if (fbSt == RD_FB_STALE_RESET) InterlockedIncrement(&ext.fbResetGen);
         else if (fbSt == RD_FB_EXEMPT) InterlockedIncrement(&ext.fbExempt);
-        else if (fbSt == RD_FB_OPEN) {
+        else if (fbSt == RD_FB_OPEN && RdRoutePostFailSafe(key.route)) {
             InterlockedIncrement(&ext.fbWould);
             if (fbMode == 2) {
                 if (!fm) __try { *(DWORD*)(key.route + 0x1F4) += 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -340,16 +358,19 @@ static u8* RdRun(int kind, u8* out, DWORD handle, const float* pt, RdInner inner
     if (g_laRdLot) InterlockedIncrement(&g_m8Misses);  // a keyed lookup the table did not answer
     if (fbMode) {
         if (fbWouldHit) InterlockedIncrement(fail ? &ext.fbAgree : &ext.fbDisagree);
-        AcquireSRWLockExclusive(&g_rdLock);
         if (!fail) {
+            AcquireSRWLockExclusive(&g_rdLock);
             if (RdFbClear(&g_rdFb, &fbKey)) InterlockedIncrement(&ext.fbResetSuccess);
-        } else if (resType != 18) {  // never trip on FailedBecauseDestinationPortalLocked (LockedDoorsDuringPlan side effect)
+            ReleaseSRWLockExclusive(&g_rdLock);
+        } else if (!fbExempt && !fbWouldHit && resType != 18 && verOk) {
+            // never record exempt Sims, never extend openUntilMs in shadow mode, never trip on type 18 (LockedDoorsDuringPlan)
+            AcquireSRWLockExclusive(&g_rdLock);
             const uint64_t winMs = (uint64_t)(ext.fbWindowMs > 0 ? ext.fbWindowMs : RD_FB_WINDOW_MS);
             const uint64_t cdMs = (uint64_t)(ext.fbCooldownMs > 0 ? ext.fbCooldownMs : RD_FB_COOLDOWN_MS);
-            if (RdFbRecord(&g_rdFb, &fbKey, &rdGen1, GetTickCount64(), 1, out, winMs, cdMs) == 1)
+            if (RdFbRecord(&g_rdFb, &fbKey, &rdGen1, (uint32_t)sver0, GetTickCount64(), 1, out, winMs, cdMs) == 1)
                 InterlockedIncrement(&ext.fbTripped);
+            ReleaseSRWLockExclusive(&g_rdLock);
         }
-        ReleaseSRWLockExclusive(&g_rdLock);
     }
     if (rep) {
         const bool same = memcmp(out, prev.res, 0x44) == 0;  // +0x44 is stale stack (docs/93 §2)

@@ -485,19 +485,25 @@ static void ApplyLaneA(const wchar_t* ini) {
     const LONG rdFb = Clamp(GetPrivateProfileIntW(L"LaneA", L"ReplanFailBreaker", 0, ini), 0, 2);
     const LONG rdFbCooldown = Clamp(GetPrivateProfileIntW(L"LaneA", L"ReplanFailBreakerCooldownMs", RD_FB_COOLDOWN_MS, ini), 250, 30000);
     const LONG rdFbWindow = Clamp(GetPrivateProfileIntW(L"LaneA", L"ReplanFailBreakerWindowMs", RD_FB_WINDOW_MS, ini), 500, 60000);
-    if (rdPerLot) any++, n += _snprintf_s(on + n, sizeof(on) - n, _TRUNCATE, "%srdPerLot", n ? " " : "");
-    if (rdFb) any++, n += _snprintf_s(on + n, sizeof(on) - n, _TRUNCATE, "%srdFailBreaker(%ld)", n ? " " : "", rdFb);
+    const bool rdActive = g_rdOn || g_fmOn;
+    if (rdPerLot && rdActive) any++, n += _snprintf_s(on + n, sizeof(on) - n, _TRUNCATE, "%srdPerLot", n ? " " : "");
+    if (rdFb && rdActive) any++, n += _snprintf_s(on + n, sizeof(on) - n, _TRUNCATE, "%srdFailBreaker(%ld)", n ? " " : "", rdFb);
+    if ((rdPerLot || rdFb) && !rdActive)
+        Log("SKIP lane a replan dedupe ext: RdRun inactive (ReplanDedupe=0 and FailMemo=0; ReplanDedupePerLot=%ld, ReplanFailBreaker=%ld)",
+            rdPerLot, rdFb);
     if (!any) { Log("lane a consumers: off ([LaneA] all 0)"); return; }
     if (!ts3native_counters.lhReady) { Log("SKIP lane a consumers: lot hub not installed (lhReady 0), tables as today"); return; }
     if (!LotHubSubscribe(LaHub, NULL)) { Log("FAIL lane a consumers: lot hub subscriber table full"); return; }
     g_laRdLot = ts3native_lanea.r[LA_RDLOT].on;  // only with the hub: without lot events the rows keep today's rule
-    ts3native_replandedupe_ext.perLotMode = rdPerLot;
-    ts3native_replandedupe_ext.fbCooldownMs = rdFbCooldown;
-    ts3native_replandedupe_ext.fbWindowMs = rdFbWindow;
-    ts3native_replandedupe_ext.fbMode = rdFb;
-    if (rdPerLot || rdFb)
-        Log("OK   lane a replan dedupe ext: ReplanDedupePerLot=%ld, ReplanFailBreaker=%ld (cooldown %ld ms, window %ld ms; unseen-only, docs/872)",
-            rdPerLot, rdFb, rdFbCooldown, rdFbWindow);
+    if (rdActive) {
+        ts3native_replandedupe_ext.perLotMode = rdPerLot;
+        ts3native_replandedupe_ext.fbCooldownMs = rdFbCooldown;
+        ts3native_replandedupe_ext.fbWindowMs = rdFbWindow;
+        ts3native_replandedupe_ext.fbMode = rdFb;
+        if (rdPerLot || rdFb)
+            Log("OK   lane a replan dedupe ext: ReplanDedupePerLot=%ld, ReplanFailBreaker=%ld (cooldown %ld ms, window %ld ms; unseen-only, docs/872)",
+                rdPerLot, rdFb, rdFbCooldown, rdFbWindow);
+    }
     if (g.mode) {
         if (g_gsTickAdded || SimLoopAdd(GsTick, "lane a: ghost sweep per lot")) {
             if (!g_gsTickAdded) InterlockedIncrement(&g_simStateWant);

@@ -48,25 +48,25 @@ static void TestReplanDedupeCore() {
     const RdLotGen g0 = RdLotGenOf(&st, 0);
     assert(!RdLotGenStale(&st, gA.global, gA.lot, gA.slot));
     assert(!RdLotGenStale(&st, gB.global, gB.lot, gB.slot));
-    // Bump lotB only: lotA stays valid, lotB is stale
+    // Bump lotB only: lotA stays valid, lotB is stale (2 = lot stale)
     RdLotBumpLot(&st, lotB);
-    assert(!RdLotGenStale(&st, gA.global, gA.lot, gA.slot));
-    assert(RdLotGenStale(&st, gB.global, gB.lot, gB.slot));
-    // Bump lotA: lotA is now stale
+    assert(RdLotGenStale(&st, gA.global, gA.lot, gA.slot) == 0);
+    assert(RdLotGenStale(&st, gB.global, gB.lot, gB.slot) == 2);
+    // Bump lotA: lotA is now stale (2 = lot stale)
     RdLotBumpLot(&st, lotA);
-    assert(RdLotGenStale(&st, gA.global, gA.lot, gA.slot));
-    // Fresh snapshot on lotA, then global bump invalidates everything (including open ground lot 0)
+    assert(RdLotGenStale(&st, gA.global, gA.lot, gA.slot) == 2);
+    // Fresh snapshot on lotA, then global bump invalidates everything (1 = global stale)
     const RdLotGen gA2 = RdLotGenOf(&st, lotA);
-    assert(!RdLotGenStale(&st, gA2.global, gA2.lot, gA2.slot));
+    assert(RdLotGenStale(&st, gA2.global, gA2.lot, gA2.slot) == 0);
     RdLotBumpGlobal(&st);
-    assert(RdLotGenStale(&st, gA2.global, gA2.lot, gA2.slot));
-    assert(RdLotGenStale(&st, g0.global, g0.lot, g0.slot));
-    // Unknown lot bump (lotId == 0) bumps global
+    assert(RdLotGenStale(&st, gA2.global, gA2.lot, gA2.slot) == 1);
+    assert(RdLotGenStale(&st, g0.global, g0.lot, g0.slot) == 1);
+    // Unknown lot bump (lotId == 0) bumps global (1 = global stale)
     const RdLotGen gA3 = RdLotGenOf(&st, lotA);
     RdLotBumpLot(&st, 0);
-    assert(RdLotGenStale(&st, gA3.global, gA3.lot, gA3.slot));
+    assert(RdLotGenStale(&st, gA3.global, gA3.lot, gA3.slot) == 1);
 
-    // 2. RdFailBreaker: 2-strike trip, cooldown expiry, window reset, lot/global/success reset, strict household exemption
+    // 2. RdFailBreaker: 2-strike trip, cooldown expiry, window reset, lot/global/sver/success reset, strict household exemption
     RdFailBreaker fb = {};
     RdLotStamps st2 = {};
     const RdLotGen genA = RdLotGenOf(&st2, lotA);
@@ -75,49 +75,59 @@ static void TestReplanDedupeCore() {
     failRes[0] = 16;  // FailedBecauseNoPath
     failRes[0x38] = 7;
     uint8_t outRes[RD_FB_RES_BYTES] = {};
+    uint32_t sver = 10;
 
     // 1st failure: does not trip
-    assert(RdFbRecord(&fb, &keyA, &genA, 1000, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
-    assert(RdFbCheck(&fb, &keyA, &st2, 1200, 0, outRes) == RD_FB_PASS);
+    assert(RdFbRecord(&fb, &keyA, &genA, sver, 1000, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 1200, 0, outRes) == RD_FB_PASS);
     // 2nd failure outside window (> 5000 ms): resets streak to 1, does not trip
-    assert(RdFbRecord(&fb, &keyA, &genA, 7000, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
-    assert(RdFbCheck(&fb, &keyA, &st2, 7100, 0, outRes) == RD_FB_PASS);
+    assert(RdFbRecord(&fb, &keyA, &genA, sver, 7000, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 7100, 0, outRes) == RD_FB_PASS);
     // 2nd consecutive failure within window: trips!
-    assert(RdFbRecord(&fb, &keyA, &genA, 7500, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 1);
+    assert(RdFbRecord(&fb, &keyA, &genA, sver, 7500, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 1);
+    // 3rd failure while already open: does NOT extend openUntilMs (still expires at 7500 + 2500 = 10000)
+    assert(RdFbRecord(&fb, &keyA, &genA, sver, 9000, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 2);
     // Unseen (!hhExempt): RD_FB_OPEN and exact result bytes returned
-    assert(RdFbCheck(&fb, &keyA, &st2, 7600, 0, outRes) == RD_FB_OPEN);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 7600, 0, outRes) == RD_FB_OPEN);
     assert(outRes[0] == 16 && outRes[0x38] == 7);
     // Strict household exemption: hhExempt=1 NEVER returns RD_FB_OPEN
-    assert(RdFbCheck(&fb, &keyA, &st2, 7600, 1, outRes) == RD_FB_EXEMPT);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 7600, 1, outRes) == RD_FB_EXEMPT);
     // Cross-lot bump (lotB) does NOT reset lotA's breaker
     RdLotBumpLot(&st2, lotB);
-    assert(RdFbCheck(&fb, &keyA, &st2, 8000, 0, outRes) == RD_FB_OPEN);
-    // Still open 1 ms before expiry, expires at openUntilMs (7500 + 2500 = 10000)
-    assert(RdFbCheck(&fb, &keyA, &st2, 9999, 0, outRes) == RD_FB_OPEN);
-    assert(RdFbCheck(&fb, &keyA, &st2, 10000, 0, outRes) == RD_FB_PASS);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 8000, 0, outRes) == RD_FB_OPEN);
+    // Still open 1 ms before expiry, expires at original openUntilMs (10000, not extended to 11500)
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 9999, 0, outRes) == RD_FB_OPEN);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 10000, 0, outRes) == RD_FB_PASS);
     // After expiry, needs 2 fresh strikes to trip again
-    assert(RdFbRecord(&fb, &keyA, &genA, 10100, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
-    assert(RdFbCheck(&fb, &keyA, &st2, 10200, 0, outRes) == RD_FB_PASS);
-    assert(RdFbRecord(&fb, &keyA, &genA, 10300, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 1);
-    assert(RdFbCheck(&fb, &keyA, &st2, 10400, 0, outRes) == RD_FB_OPEN);
-    // Same-lot bump immediately resets breaker
+    assert(RdFbRecord(&fb, &keyA, &genA, sver, 10100, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 10200, 0, outRes) == RD_FB_PASS);
+    assert(RdFbRecord(&fb, &keyA, &genA, sver, 10300, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 1);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 10400, 0, outRes) == RD_FB_OPEN);
+    // Static routing write (sver change) immediately resets breaker
+    sver++;
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 10450, 0, outRes) == RD_FB_STALE_RESET);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 10451, 0, outRes) == RD_FB_PASS);
+    // Trip again under new sver, then same-lot bump resets it
+    assert(RdFbRecord(&fb, &keyA, &genA, sver, 10460, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
+    assert(RdFbRecord(&fb, &keyA, &genA, sver, 10470, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 1);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 10480, 0, outRes) == RD_FB_OPEN);
     RdLotBumpLot(&st2, lotA);
-    assert(RdFbCheck(&fb, &keyA, &st2, 10500, 0, outRes) == RD_FB_STALE_RESET);
-    assert(RdFbCheck(&fb, &keyA, &st2, 10501, 0, outRes) == RD_FB_PASS);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 10500, 0, outRes) == RD_FB_STALE_RESET);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 10501, 0, outRes) == RD_FB_PASS);
     // Trip again under new lotA gen, then global bump resets it
     const RdLotGen genA2 = RdLotGenOf(&st2, lotA);
-    assert(RdFbRecord(&fb, &keyA, &genA2, 11000, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
-    assert(RdFbRecord(&fb, &keyA, &genA2, 11100, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 1);
-    assert(RdFbCheck(&fb, &keyA, &st2, 11200, 0, outRes) == RD_FB_OPEN);
+    assert(RdFbRecord(&fb, &keyA, &genA2, sver, 11000, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
+    assert(RdFbRecord(&fb, &keyA, &genA2, sver, 11100, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 1);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 11200, 0, outRes) == RD_FB_OPEN);
     RdLotBumpGlobal(&st2);
-    assert(RdFbCheck(&fb, &keyA, &st2, 11300, 0, outRes) == RD_FB_STALE_RESET);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 11300, 0, outRes) == RD_FB_STALE_RESET);
     // Trip again, then a succeeding plan immediately clears it
     const RdLotGen genA3 = RdLotGenOf(&st2, lotA);
-    assert(RdFbRecord(&fb, &keyA, &genA3, 12000, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
-    assert(RdFbRecord(&fb, &keyA, &genA3, 12100, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 1);
-    assert(RdFbCheck(&fb, &keyA, &st2, 12200, 0, outRes) == RD_FB_OPEN);
-    assert(RdFbRecord(&fb, &keyA, &genA3, 12300, 0, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
-    assert(RdFbCheck(&fb, &keyA, &st2, 12400, 0, outRes) == RD_FB_PASS);
+    assert(RdFbRecord(&fb, &keyA, &genA3, sver, 12000, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
+    assert(RdFbRecord(&fb, &keyA, &genA3, sver, 12100, 1, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 1);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 12200, 0, outRes) == RD_FB_OPEN);
+    assert(RdFbRecord(&fb, &keyA, &genA3, sver, 12300, 0, failRes, RD_FB_WINDOW_MS, RD_FB_COOLDOWN_MS) == 0);
+    assert(RdFbCheck(&fb, &keyA, &st2, sver, 12400, 0, outRes) == RD_FB_PASS);
 }
 
 static void TestReplanDedupe() {
@@ -357,7 +367,8 @@ static void TestReplanDedupe() {
         run(3, pt);  // unseen retry -> fast-failed without running RdtIc!
         assert(g_rdtPlans == p0 + 2 && ext.fbWould == would0 + 1 && ext.fbServed == serv0 + 1);
         assert(*(DWORD*)out == 16 && *(DWORD*)(g_rdtRoute + 0x1F4) == cnt0 + 1);
-        // Strict household exemption: household (1), unknown (0), seen NPC (3) MUST NEVER be fast-failed
+        // Strict household exemption: household (1), unknown (0), seen NPC (3), and worker-thread unknown (t_hcJob!=0, t_hcScope==0)
+        // MUST NEVER be fast-failed
         KdScopeSet(0x25000001, 1);
         fresh();
         run(3, pt);
@@ -370,13 +381,49 @@ static void TestReplanDedupe() {
         fresh();
         run(3, pt);
         assert(g_rdtPlans == p0 + 5 && ext.fbExempt == ex0 + 3 && ext.fbServed == serv0 + 1);
-        // Same-lot bump resets breaker immediately for unseen Sim
+        // Worker thread (t_hcJob != 0) with t_hcScope == 0 MUST stay exempt even when sim-thread KdScopeSet(handle, 2) is set!
+        {
+            const LONG job0 = t_hcJob, sc0 = t_hcScope;
+            KdScopeSet(0x25000001, 2);
+            t_hcJob = 1, t_hcScope = 0;
+            fresh();
+            run(3, pt);
+            assert(g_rdtPlans == p0 + 6 && ext.fbExempt == ex0 + 4 && ext.fbServed == serv0 + 1);
+            t_hcJob = job0, t_hcScope = sc0;
+        }
+        // Safety gates: world not quiet, P4 active, or Route not in safe post-failure state -> MUST NOT fast-fail
         KdScopeSet(0x25000001, 2);
+        planner[0x10E] = 1;
+        fresh(); run(3, pt);
+        planner[0x10E] = 0;
+        assert(g_rdtPlans == p0 + 7 && ext.fbServed == serv0 + 1);
+        g_p4On = 1;
+        fresh(); run(3, pt);
+        g_p4On = 0;
+        assert(g_rdtPlans == p0 + 8 && ext.fbServed == serv0 + 1);
+        *(DWORD*)(g_rdtRoute + 0xF0) = 0;  // valid path index (not post-failure)
+        fresh(); run(3, pt);
+        assert(g_rdtPlans == p0 + 9 && ext.fbServed == serv0 + 1);
+        // Static routing write (sver change) resets breaker immediately
+        k.snIc[0]++;
+        fresh(); run(3, pt);  // stale-reset, runs vanilla plan (strike 1 under new sver)
+        assert(g_rdtPlans == p0 + 10 && ext.fbResetGen == rGen0 + 1 && ext.fbServed == serv0 + 1);
+        // Re-trip under new sver, then same-lot bump resets breaker immediately
+        fresh(); run(3, pt);  // strike 2 -> trips again
+        assert(g_rdtPlans == p0 + 11);
         RdOnLotEvent(lotA);
         fresh();
         run(3, pt);  // stale-reset, runs vanilla plan (strike 1 under new gen)
-        assert(g_rdtPlans == p0 + 6 && ext.fbResetGen == rGen0 + 1 && ext.fbServed == serv0 + 1);
+        assert(g_rdtPlans == p0 + 12 && ext.fbResetGen == rGen0 + 2 && ext.fbServed == serv0 + 1);
+        // Exempt Sims failing twice MUST NOT record or trip the breaker
+        memset(&g_rdFb, 0, sizeof(g_rdFb));
+        KdScopeSet(0x25000001, 1);  // household
+        const LONG tripEx = ext.fbTripped;
+        fresh(); run(3, pt);
+        fresh(); run(3, pt);
+        assert(ext.fbTripped == tripEx);
         // Result type 18 (FailedBecauseDestinationPortalLocked) never trips breaker
+        KdScopeSet(0x25000001, 2);
         memset(&g_rdFb, 0, sizeof(g_rdFb));
         g_rdtType = 18;
         const LONG trip18 = ext.fbTripped;
