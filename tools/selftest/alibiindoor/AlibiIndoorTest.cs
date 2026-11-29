@@ -44,16 +44,17 @@ static class AlibiIndoorTest
         Check(AlibiIndoorCore.Decide(true, false, true, true, true, float.PositiveInfinity, 4f, false, true) == AlibiIndoorCore.kShort, "Infinity distance rejected");
         Check(AlibiIndoorCore.Decide(true, false, true, true, true, 10f, 0f, false, true) == AlibiIndoorCore.kShort, "non-positive minDistM rejected");
 
-        // 6. Lot eligibility predicate (dormant land lot only; reject active/player, world, houseboat, resort, tomb, basement)
-        Check(AlibiIndoorCore.LotEligible(true, false, true, false, false, false, 0), "dormant ground-floor land lot: ok");
-        Check(AlibiIndoorCore.LotEligible(true, false, true, false, false, false, 2), "dormant upper-floor land lot: ok");
-        Check(!AlibiIndoorCore.LotEligible(false, false, true, false, false, false, 0), "world lot rejected");
-        Check(!AlibiIndoorCore.LotEligible(true, true, true, false, false, false, 0), "active/player lot rejected");
-        Check(!AlibiIndoorCore.LotEligible(true, false, false, false, false, false, 0), "non-dormant lot rejected");
-        Check(!AlibiIndoorCore.LotEligible(true, false, true, true, false, false, 0), "houseboat rejected");
-        Check(!AlibiIndoorCore.LotEligible(true, false, true, false, true, false, 0), "resort rejected");
-        Check(!AlibiIndoorCore.LotEligible(true, false, true, false, false, true, 0), "tomb rejected");
-        Check(!AlibiIndoorCore.LotEligible(true, false, true, false, false, false, -1), "basement (level < 0) rejected");
+        // 6. Lot eligibility predicate (dormant land lot only; reject active/player, world, houseboat, resort, tomb, apartment/shell, basement)
+        Check(AlibiIndoorCore.LotEligible(true, false, true, false, false, false, false, 0), "dormant ground-floor land lot: ok");
+        Check(AlibiIndoorCore.LotEligible(true, false, true, false, false, false, false, 2), "dormant upper-floor land lot: ok");
+        Check(!AlibiIndoorCore.LotEligible(false, false, true, false, false, false, false, 0), "world lot rejected");
+        Check(!AlibiIndoorCore.LotEligible(true, true, true, false, false, false, false, 0), "active/player lot rejected");
+        Check(!AlibiIndoorCore.LotEligible(true, false, false, false, false, false, false, 0), "non-dormant lot rejected");
+        Check(!AlibiIndoorCore.LotEligible(true, false, true, true, false, false, false, 0), "houseboat rejected");
+        Check(!AlibiIndoorCore.LotEligible(true, false, true, false, true, false, false, 0), "resort rejected");
+        Check(!AlibiIndoorCore.LotEligible(true, false, true, false, false, true, false, 0), "tomb rejected");
+        Check(!AlibiIndoorCore.LotEligible(true, false, true, false, false, false, true, 0), "apartment / high-rise shell rejected");
+        Check(!AlibiIndoorCore.LotEligible(true, false, true, false, false, false, false, -1), "basement (level < 0) rejected");
         Check(AlibiIndoorCore.Decide(true, false, true, false, true, 15f, 4f, false, true) == AlibiIndoorCore.kLot, "ineligible lot returns kLot");
 
         // 7. Actor eligibility predicate (human, indoors, exiting, not held/carrying/riding, no followers/group)

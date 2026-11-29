@@ -190,6 +190,7 @@ const TUNING_XML = `<?xml version="1.0" encoding="utf-8"?>
     <kAlibiWalkMinM value="60" />
     <kAlibiWalkTailM value="10" />
     <kAlibiIndoor value="False" />
+    <kAlibiIndoorLog value="False" />
     <kAlibiIndoorMinM value="4" />
     <kAlibiIndoorWalkSpeedMps value="1.5" />
     <kAlibiIndoorMinSec value="2" />

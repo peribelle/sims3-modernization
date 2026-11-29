@@ -534,6 +534,7 @@ namespace Ts3Fixes
         [Tunable] public static float kAlibiWalkMinM = 60f;  // alibiwalk: shortest planned route (m) that is cut
         [Tunable] public static float kAlibiWalkTailM = 10f;  // alibiwalk: metres of the route's last walking path the Sim still walks
         [Tunable] public static bool kAlibiIndoor = false;  // alibiindoor (docs/873, AlibiIndoor.cs): unseen NPC indoor exit on a dormant land lot sleeps realistic walk time then places at exterior portal and replans; never household Sims
+        [Tunable] public static bool kAlibiIndoorLog = false;  // alibiindoorlog: observe mode when alibiindoor is off (counts qualifying unseen indoor exits in kAliWould without sleeping or moving Sims)
         [Tunable] public static float kAlibiIndoorMinM = 4f;  // alibiindoor: shortest indoor distance to exterior portal (m) eligible for shortcut
         [Tunable] public static float kAlibiIndoorWalkSpeedMps = 1.5f;  // alibiindoor: assumed indoor walk speed (m/s) for realistic walk-time sleep
         [Tunable] public static float kAlibiIndoorMinSec = 2f;  // alibiindoor: minimum simulated walk-time sleep (1x-seconds / sim-minutes)

@@ -12,7 +12,7 @@ namespace Ts3Fixes
         public const int kWould = 1;        // eligible, but switch disabled (observe mode)
         public const int kExempt = 2;       // household, selected, or unknown-scope Sim (strictly exempt)
         public const int kSeen = 3;         // Sim or target exterior portal is on screen or inside CamSafe margin/hold
-        public const int kLot = 4;          // active/player lot, non-land/non-dormant lot, houseboat, resort, tomb, or basement
+        public const int kLot = 4;          // active/player lot, non-land/non-dormant lot, houseboat, resort, tomb, apartment/shell, or basement
         public const int kScope = 5;        // actor out of scope (non-human, not indoors, not exiting, held/carrying/riding, followers/group)
         public const int kDisconnected = 6; // Sim's room has no open portal path to the outside (walled-in / disconnected room)
         public const int kShort = 7;        // distance invalid or shorter than minDistM
@@ -25,10 +25,10 @@ namespace Ts3Fixes
         public const int kAbortLot = 4;        // lot became active, non-dormant, or otherwise ineligible
 
         // Pure lot eligibility predicate: must be a dormant, non-active/non-player land lot above ground (level >= 0),
-        // excluding houseboats, resorts, and tombs.
-        public static bool LotEligible(bool isLandLot, bool isActiveOrPlayerLot, bool isDormant, bool isHouseboat, bool isResort, bool isTomb, int level)
+        // excluding houseboats, resorts, tombs, and Late Night apartment / high-rise shell lots.
+        public static bool LotEligible(bool isLandLot, bool isActiveOrPlayerLot, bool isDormant, bool isHouseboat, bool isResort, bool isTomb, bool isApartmentOrShell, int level)
         {
-            return isLandLot && !isActiveOrPlayerLot && isDormant && !isHouseboat && !isResort && !isTomb && level >= 0;
+            return isLandLot && !isActiveOrPlayerLot && isDormant && !isHouseboat && !isResort && !isTomb && !isApartmentOrShell && level >= 0;
         }
 
         // Pure actor eligibility predicate: human NPC currently indoors on a route exiting to the exterior,

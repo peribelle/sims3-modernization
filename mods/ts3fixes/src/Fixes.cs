@@ -1787,7 +1787,7 @@ namespace Ts3Fixes
         // [4940-4959] nextplan (NextPlan.cs, docs/686 §38; reserved by hand 2026-11-26): passes / would / queued / nothing / delay
         // skipped / kept delay / NPC budget / claims / claimed scored down / would / same target claimed / in use / expired / errors /
         // picks measured / dropped by a higher-priority add / lines / searches timed / other skips / household autonomous acts done.
-        // [4960-4969] alibiindoor (AlibiIndoor.cs, docs/873): indoor exit checks / would (off) / done / household exempt / seen /
+        // [4960-4969] alibiindoor / alibiindoorlog (AlibiIndoor.cs, docs/873): indoor exit checks / would (observe) / done / household exempt / seen /
         // lot or actor scope / disconnected room / short or no exterior spot / aborted during sleep or replan / errors.
         const int kCounterSlots = 4970;  // 4970 from alibiindoor (4960-4969)
         static int[] sCountersCache;
@@ -2311,6 +2311,7 @@ namespace Ts3Fixes
                 case "alibiwalk": return Instantiator.kAlibiWalk;  // AlibiWalk.cs (docs/691): an unseen NPC's long walk off the active lot cut to its tail, off
                 case "alibiwalklog": return Instantiator.kAlibiWalkLog;  // AlibiWalk.cs: count what alibiwalk would cut, off
                 case "alibiindoor": return Instantiator.kAlibiIndoor;  // AlibiIndoor.cs (docs/873): an unseen NPC's dormant-lot indoor exit shortcut with realistic walk-time sleep, off
+                case "alibiindoorlog": return Instantiator.kAlibiIndoorLog;  // AlibiIndoor.cs (docs/873): observe mode when alibiindoor is off (counts qualifying exits in kAliWould), off
                 case "elevskiphhunseen": return Instantiator.kElevSkipHhUnseen;  // ElevSkip.cs (docs/686 §33): with elevskip + elevskiphh, unseen household Sims (not the selected Sim) go at once with no fade; explicit opt-in lifting the household-never-unseen rule for elevator skips only, off
                 case "elevtriplog": return Instantiator.kElevTripLog;  // ElevSkip.cs (docs/686 §33): one line per car launch (riders, wait in the car), per Sim set through and per parked-car boarding, off
                 case "elevparked": return Instantiator.kElevParked;  // ElevParked.cs (docs/686 §34): an NPC boarding at closed doors where the column's car stands gets the doors opened at once instead of EA's 7 sim-minute call, ON by default (import 2026-11-27)

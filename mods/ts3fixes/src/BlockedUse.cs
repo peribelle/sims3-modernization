@@ -398,7 +398,13 @@ namespace Ts3Fixes
 
             public bool RouteOrig(Route r) { return false; }  // receives DoRoute's original body
 
-            bool AlwRoute(Route r) { AliBefore(OwnerSim, r); AlwBefore(OwnerSim, r); return RouteOrig(r); }
+            bool AlwRoute(Route r)
+            {
+                AliBefore(OwnerSim, r);
+                if (r != null && r.PlanResult.mType == RoutePlanResultType.Succeeded && OwnerSim != null && !OwnerSim.HasBeenDestroyed && !OwnerSim.HasExitReason())
+                    AlwBefore(OwnerSim, r);
+                return RouteOrig(r);
+            }
 
             // The walk answered false. A plan that failed on the way (a replan) with no exit reason on the Sim gets the
             // rules of a failed first plan; a walk that was cancelled or interrupted keeps its answer.

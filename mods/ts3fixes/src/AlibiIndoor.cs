@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Sims3.Gameplay;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Controllers;
@@ -11,21 +12,23 @@ using Sims3.SimIFace;
 
 namespace Ts3Fixes
 {
-    // docs/873 alibiindoor: unseen dormant-lot indoor exit shortcut (Phase 2 Tier-2 counterpart to alibiwalk, docs/691).
+    // docs/873 alibiindoor / alibiindoorlog: unseen dormant-lot indoor exit shortcut (Phase 2 Tier-2 counterpart to alibiwalk, docs/691).
     // At SimRoutingComponent.DoRoute with a successful plan (through BuRouteHook.AlwRoute in BlockedUse.cs): when an unseen
-    // human NPC is indoors on a dormant, non-camera land lot (never active/player lot, houseboat, resort, tomb, or basement)
+    // human NPC is indoors on a dormant, non-camera land lot (never active/player lot, houseboat, resort, tomb, apartment/shell, or basement)
     // and its planned route exits to the exterior, verify room connectivity to the outside (HrReachesOutside), sleep a
-    // realistic clamped indoor walk duration in short chunks (re-checking CamSafe, HouseholdExempt, cancellation, and lot
-    // dormancy), then place the Sim at a safe exterior spot near lot.EntryPoint() and replan the remainder of the route.
-    // If the camera approaches or the interaction cancels during the sleep, abort cleanly and fall back to normal EA routing.
-    // Default OFF (alibiindoor=false): still counts qualifying exits in observe mode (kAliWould). Zero save data, zero native
-    // detours. Counters 4960-4969. AlibiIndoorCheck result | run.
+    // realistic clamped indoor walk duration in short chunks (re-checking CamSafe, HouseholdExempt, cancellation, world/travel,
+    // Sim state, and lot dormancy), then place the Sim at a safe exterior spot near lot.EntryPoint() and replan the remainder
+    // of the route. If the camera approaches or the interaction cancels during the sleep, abort cleanly and fall back to normal EA routing.
+    // Default OFF (alibiindoor=false, alibiindoorlog=false): early-returns with zero work or CamSafe counter mutation when both
+    // switches are off. With alibiindoorlog=true alone, runs observe mode (counts qualifying exits in kAliWould). Zero save data,
+    // zero native detours. Counters 4960-4969. AlibiIndoorCheck result | run.
     public static partial class Fixes
     {
         const int kAliChecks = 4960, kAliWould = 4961, kAliDone = 4962, kAliExempt = 4963, kAliSeen = 4964,
             kAliLotOrScope = 4965, kAliDisconnected = 4966, kAliShort = 4967, kAliAbort = 4968, kAliErrors = 4969;
         const uint kAliSleepChunkTicks = 15u;  // 0.5 sim-min chunks so camera approach / cancel aborts promptly
         static string sAliLast = "", sAliLastError = "";
+        static int sAliUndoFailLog;
 
         static void AliError(Exception e)
         {
@@ -64,13 +67,15 @@ namespace Ts3Fixes
             bool houseboat = lot.IsHouseboatLot();
             bool resort = lot.ResortManager != null;
             bool tomb = lot.TombRoomManager != null || TombRoomManager.IsObjectInATombRoom(sim);
-            return AlibiIndoorCore.LotEligible(!lot.IsWorldLot, activeOrPlayer, dormant, houseboat, resort, tomb, sim.Level);
+            bool apartmentOrShell = lot.IsApartmentLot || (lot.BuildableShells != null && lot.BuildableShells.Length > 0);
+            return AlibiIndoorCore.LotEligible(!lot.IsWorldLot, activeOrPlayer, dormant, houseboat, resort, tomb, apartmentOrShell, sim.Level);
         }
 
         static int AliRecheck(Sim sim, Lot lot, Route r, Vector3 portal, Vector3 end)
         {
             bool enabled = ShortcutOn("alibiindoor");
-            bool gone = sim == null || sim.HasBeenDestroyed || sim.HasExitReason() || sim.LotCurrent != lot;
+            bool gone = sim == null || sim.HasBeenDestroyed || sim.HasExitReason() || sim.LotCurrent != lot
+                || WorldGone() || GameStates.IsTravelling || sim.IsOutside || LotManager.RoomIdIsOutside(sim.RoomId) || UfHeld(sim);
             if (gone || !enabled)
                 return AlibiIndoorCore.GuardrailRecheck(enabled, gone, false, false, false, false);
             bool exempt = AliExempt(sim);
@@ -83,6 +88,8 @@ namespace Ts3Fixes
         // Called by BuRouteHook.AlwRoute (BlockedUse.cs) before AlwBefore / RouteOrig for a successful plan.
         internal static void AliBefore(Sim sim, Route r)
         {
+            bool enabled = ShortcutOn("alibiindoor");
+            if (!enabled && !ShortcutOn("alibiindoorlog")) return;
             int[] c = PatchCounters();
             Vector3 from = Vector3.Invalid, fwd = Vector3.Invalid;
             bool moved = false;
@@ -134,7 +141,6 @@ namespace Ts3Fixes
                     camSafe = !onScreen && CsDecide(sim, false, r.DestObj as IHasScriptProxy, portal, end);
                 }
 
-                bool enabled = ShortcutOn("alibiindoor");
                 int v = AlibiIndoorCore.Decide(enabled, exempt, actorOk, lotOk, roomsConnected, distM, Instantiator.kAlibiIndoorMinM, onScreen, camSafe);
                 if (v == AlibiIndoorCore.kExempt) { c[kAliExempt]++; return; }
                 if (v == AlibiIndoorCore.kScope || v == AlibiIndoorCore.kLot) { c[kAliLotOrScope]++; return; }
@@ -187,7 +193,6 @@ namespace Ts3Fixes
                 if (res.Succeeded())
                 {
                     c[kAliDone]++;
-                    CsWatch(sim.ObjectId.Value, System.Environment.TickCount, 1);
                     sAliLast = sim.FullName + " " + name + ": " + distM.ToString("0.0") + " m indoor exit (" + walkSec.ToString("0.0") + "s) to " + BuAt(pos);
                     return;
                 }
@@ -196,8 +201,17 @@ namespace Ts3Fixes
                 c[kAliAbort]++;
                 PlaceSim(sim, from, fwd, "alibiindoor undo " + name);
                 moved = false;
-                r.Replan();
-                sAliLast = sim.FullName + " " + name + ": exterior replan " + res.mType + ", undone";
+                RoutePlanResult undoRes = r.Replan();
+                if (!undoRes.Succeeded())
+                {
+                    if (sAliUndoFailLog++ < 5)
+                        DiagLine("alibiindoor: undo replan failed " + sim.FullName + " " + name + ": exterior " + res.mType + ", undo " + undoRes.mType);
+                    sAliLast = sim.FullName + " " + name + ": exterior replan " + res.mType + ", undo replan failed (" + undoRes.mType + ")";
+                }
+                else
+                {
+                    sAliLast = sim.FullName + " " + name + ": exterior replan " + res.mType + ", undone";
+                }
             }
             catch (ResetException) { throw; }
             catch (Exception e)
@@ -205,7 +219,15 @@ namespace Ts3Fixes
                 AliError(e);
                 if (moved && from != Vector3.Invalid)
                 {
-                    try { PlaceSim(sim, from, fwd, "alibiindoor undo"); r.Replan(); } catch (ResetException) { throw; } catch (Exception) { }
+                    try
+                    {
+                        PlaceSim(sim, from, fwd, "alibiindoor undo");
+                        RoutePlanResult undoRes = r.Replan();
+                        if (!undoRes.Succeeded() && sAliUndoFailLog++ < 5)
+                            DiagLine("alibiindoor: catch undo replan failed " + sim.FullName + ": " + undoRes.mType);
+                    }
+                    catch (ResetException) { throw; }
+                    catch (Exception) { }
                 }
             }
         }
@@ -217,6 +239,7 @@ namespace Ts3Fixes
             {
                 int[] c = PatchCounters();
                 string sw = "alibiindoor " + (ShortcutOn("alibiindoor") ? "on" : "off")
+                    + ", alibiindoorlog " + (ShortcutOn("alibiindoorlog") ? "on" : "off")
                     + ", camsafe " + (ShortcutOn("camsafe") ? "on" : "off")
                     + ", min " + Instantiator.kAlibiIndoorMinM + " m, speed " + Instantiator.kAlibiIndoorWalkSpeedMps + " m/s"
                     + ", clamp " + Instantiator.kAlibiIndoorMinSec + "-" + Instantiator.kAlibiIndoorMaxSec + " s";
