@@ -293,7 +293,7 @@ static int __cdecl HcDoorEnter(DWORD* slot) {
     // is left to the live ask, as for DoorMemoX=3.
     DsAsk ds = {};
     if (share && !DmxHeld(key[0]) && DsBefore(key, DmxDeleg(), HcNow(), &ds)) {
-        g_hcDoorAns = 2;
+        g_hcDoorAns = ds.ans;
         return 1;
     }
     if (xm != g_dmxLast) {  // a flip (either way): nothing filled under the other mode is used

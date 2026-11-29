@@ -9,9 +9,13 @@
 
 enum { DS_SETS = 256, DS_WAYS = 4, DS_ROWS = DS_SETS * DS_WAYS };
 enum { DS_NONE, DS_VALID, DS_OTHERGEN, DS_OLD, DS_FINDS };  // DsFind
-// ts3fixes' note: a plain door open to anybody, a portal no rule reads (both: every ordinary Sim and every router that is
-// no Sim), any portal asked by a router that is no Sim (only such routers)
+// ts3fixes' note: a plain door open to anybody (or class-wide locked, docs/871), a portal no rule reads (both: every
+// ordinary Sim and every router that is no Sim), any portal asked by a router that is no Sim (only such routers)
 enum { DS_KIND_NONE, DS_KIND_DOOR, DS_KIND_INERT, DS_KIND_NOACTOR, DS_KINDS };
+// PortalLockedCallbackResults cached in DsRow.ans: 2 = unlocked (default), 1 = locked (DoorShareNeg, docs/871)
+enum { DS_ANS_NONE = 0, DS_ANS_LOCKED = 1, DS_ANS_UNLOCKED = 2 };
+// op 41 hi bit: note is for a locked (1) answer rather than unlocked (2)
+enum { DS_NOTE_LOCKED = 0x100 };
 // op 40's 16 bits: ordinary Sim, player command, the router is no Sim, 13 bits of the router's id. Neither class bit set:
 // bits 3-15 hold the reason (DS_WHY_*)
 enum { DS_C_ORDINARY = 1, DS_C_COMMAND = 2, DS_C_NOACTOR = 4, DS_C_SIMSHIFT = 3 };
@@ -33,12 +37,14 @@ enum { DS_SRC_UNKNOWN, DS_SRC_LOCK, DS_SRC_OWNERLIST, DS_SRC_LOTHANDLER, DS_SRC_
 enum { DS_SRC_OP_BASE = 16 };
 enum { DS_IC_SLOTS = 40, DS_WEV_SLOTS = 17 };
 
-// a row answers "unlocked" (2) for every router of its class: the key has no Sim in it
+// a row answers ans (DS_ANS_UNLOCKED = 2, or DS_ANS_LOCKED = 1 under DoorShareNeg) for every router of its class: the key
+// has no Sim in it
 struct DsRow {
     uint32_t key[7];  // lot id, portal owner id (two words each), room from, room to, initialLocked
     uint32_t deleg;   // the event 59 delegate slot when the row was written
     DsGen gen;        // the stamps of its lot and owner, and the global one, when the row was written
     int32_t kind;     // DS_KIND_* (0 = empty)
+    int32_t ans;      // DS_ANS_UNLOCKED (2) or DS_ANS_LOCKED (1)
     int64_t t;        // when a live ask last confirmed it
 };
 struct DsTable { DsRow r[DS_ROWS]; };
@@ -101,6 +107,12 @@ static inline int DsSrcScope(int src, uint32_t idHash) {
         default: return DS_SC_GLOBAL;  // DS_SRC_UNKNOWN (an older package's plain bump), the arm at world load, a newer package
     }
 }
+// docs/871: with DoorShareNeg on, fire (pets / barn doors skip locks) and household changes (SelectedHousehold /
+// SelectedActor locks owned by the active household) also clear rows via the global stamp. Off (0): identical to DsSrcScope.
+static inline int DsSrcScopeNeg(int src, uint32_t idHash, int negMode) {
+    if (negMode && (src == DS_SRC_FIRE || src == DS_SRC_FIREBUFF || src == DS_SRC_HOUSEHOLD)) return DS_SC_GLOBAL;
+    return DsSrcScope(src, idHash);
+}
 // routesnap's IC slots (kSnIcDef order). 4-11 add or remove the portals of one object (arg 1 = its id): its rows go, in
 // case the object behind the id is another one now. 12 SetPortalCost and 13 SetPortalAgeGenderFlags only feed the planner's
 // own lock test, whose result is the key's initialLocked: nothing to clear. 14 SetPortalLockStatus (arg 1 = lot id) turns a
@@ -141,12 +153,15 @@ static inline int DsFind(DsTable* t, const uint32_t* k7, const DsGen* gen, uint3
     *out = r;
     return DS_VALID;
 }
-// a live "unlocked" answer ts3fixes marked as shareable: the key's row is written or refreshed (one row a key; a full set
-// loses its oldest row). A no-actor note on a row that still holds as a door or inert row only confirms it: that row
-// serves both classes.
-static inline void DsPut(DsTable* t, const uint32_t* k7, const DsGen* gen, uint32_t deleg, int64_t now, int kind) {
+// a live answer ts3fixes marked as shareable: the key's row is written or refreshed (one row a key; a full set loses its
+// oldest row). A no-actor note on a row that still holds with the same answer as a door or inert row only confirms it: that
+// row serves both classes.
+static inline void DsPutAns(DsTable* t, const uint32_t* k7, const DsGen* gen, uint32_t deleg, int64_t now, int kind, int ans) {
     DsRow* w = DsPeek(t, k7);
-    if (w && kind == DS_KIND_NOACTOR && w->kind != DS_KIND_NOACTOR && DsGenSame(&w->gen, gen) && w->deleg == deleg) { w->t = now; return; }
+    if (w && kind == DS_KIND_NOACTOR && w->kind != DS_KIND_NOACTOR && w->ans == ans && DsGenSame(&w->gen, gen) && w->deleg == deleg) {
+        w->t = now;
+        return;
+    }
     DsRow* s = DsSet(t, k7);
     for (int i = 0; i < DS_WAYS && !w; i++)
         if (!s[i].kind) w = &s[i];
@@ -156,7 +171,10 @@ static inline void DsPut(DsTable* t, const uint32_t* k7, const DsGen* gen, uint3
             if (s[i].t < w->t) w = &s[i];
     }
     for (int i = 0; i < 7; i++) w->key[i] = k7[i];
-    w->deleg = deleg, w->gen = *gen, w->kind = kind, w->t = now;
+    w->deleg = deleg, w->gen = *gen, w->kind = kind, w->ans = ans, w->t = now;
+}
+static inline void DsPut(DsTable* t, const uint32_t* k7, const DsGen* gen, uint32_t deleg, int64_t now, int kind) {
+    DsPutAns(t, k7, gen, deleg, now, kind, DS_ANS_UNLOCKED);
 }
 
 // --- classes ---
@@ -191,6 +209,11 @@ static inline int DsMayTake(uint32_t bits, uint32_t simLo, uint32_t simHi, int s
     if (bits & DS_C_COMMAND) return DS_NO_COMMAND;
     if (scope != 2 && scope != 3 && !household) return DS_NO_SCOPE;
     return DS_TAKE_OK;
+}
+// docs/871: negative ("locked") rows strictly exempt household, selected and unknown scope even when DoorShareHousehold or
+// [Experimental] HouseholdToo is on (a household member must never be falsely blocked by a non-household lock).
+static inline int DsMayTakeAns(uint32_t bits, uint32_t simLo, uint32_t simHi, int scope, int household, int kind, int ans) {
+    return DsMayTake(bits, simLo, simHi, scope, ans == DS_ANS_LOCKED ? 0 : household, kind);
 }
 
 // every nth valid answer is asked anyway (n <= 1: every one); *seq is the caller's running count

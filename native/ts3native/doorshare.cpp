@@ -62,6 +62,14 @@ struct DoorShareCounters {
     LONG bumpWev[DS_WEV_SLOTS];// ... by World event id (0-0x10)
     LONG bumpSrc[DS_SRC_SLOTS];// ... by ts3fixes doorgen source (DS_SRC_*; 15 = the arm at world load)
     volatile LONGLONG liveUs; // the live asks' wait, us
+    // docs/871: [RouteSnap] DoorShareNeg (0 off, 1 shadow, 2 serve)
+    volatile LONG negMode;        // runtime switch: 0 off, 1 shadow (would/agree/disagree), 2 serve
+    LONG negHits;                 // locked (1) answers served from a row
+    LONG negWould;                // valid negative rows eligible to serve, asked live (shadow or sampled re-ask)
+    LONG negAgree;                // of them: live answer was also locked (1)
+    LONG negDisagree;             // of them: live answer differed (must stay 0; in negMode == 2 turns negMode off)
+    LONG negPuts[DS_KINDS];       // negative rows written: (unused), plain door, inert portal, no-actor only
+    LONG negNoTake[DS_TAKE_WHYS]; // valid negative row not used (strict household exemption counts in DS_NO_SCOPE)
 };
 extern "C" __declspec(dllexport) DoorShareCounters ts3native_doorshare = {};
 
@@ -79,7 +87,9 @@ struct DsAsk {
     DWORD deleg;
     LONGLONG now;
     const DsRow* row;  // a valid row that was not used as the answer (check, shadow or not allowed)
+    DWORD ans;         // answer to return when DsBefore returns true (DS_ANS_UNLOCKED = 2, DS_ANS_LOCKED = 1)
     bool on;
+    bool negWould;     // valid negative row eligible to serve, asked live (shadow or sampled check)
 };
 
 // --- change events (any thread; the stamps only ever grow) ---
@@ -111,7 +121,7 @@ static void DsSrcBump(int src, uint32_t idHash) {
     DoorShareCounters& c = ts3native_doorshare;
     if (!c.ready) return;
     InterlockedIncrement(&c.bumpSrc[src >= 0 && src < DS_SRC_SLOTS ? src : DS_SRC_UNKNOWN]);
-    DsBumpScope(DsSrcScope(src, idHash), idHash);
+    DsBumpScope(DsSrcScopeNeg(src, idHash, (int)c.negMode), idHash);
 }
 
 // UserDiag op 41 (sim thread, inside the managed handler of the ask being served): the answer just given is shareable
@@ -130,10 +140,10 @@ static u8 DsClassOp(DWORD lo, DWORD hi) {
 
 static LONG DsUs(LONGLONG ticks) { return g_qpf.QuadPart ? (LONG)(ticks * 1000000 / g_qpf.QuadPart) : 0; }
 
-// worker, in a job, before the ask goes out. true = answered "unlocked" from a row (the caller returns 2, no host call).
+// worker, in a job, before the ask goes out. true = answered from a row (the caller returns a->ans, no host call).
 static bool DsBefore(const DWORD* key, DWORD deleg, LONGLONG now, DsAsk* a) {
     DoorShareCounters& c = ts3native_doorshare;
-    a->on = false, a->row = NULL;
+    a->on = false, a->row = NULL, a->ans = 0, a->negWould = false;
     const LONG mode = c.mode;
     if (!mode || !c.ready) return false;  // not installed: a runtime switch flip does nothing
     InterlockedIncrement(&c.asks);
@@ -160,13 +170,29 @@ static bool DsBefore(const DWORD* key, DWORD deleg, LONGLONG now, DsAsk* a) {
         }
         return false;
     }
+    if (row->ans == DS_ANS_LOCKED) {
+        const LONG negMode = c.negMode;
+        if (!negMode) return false;
+        a->row = row;
+        // docs/871: strict household exemption: household, selected and unknown scope NEVER take a cached locked answer
+        const int why = DsMayTakeAns((uint32_t)t_dsBits, k9[2], k9[3], t_hcScope, 0, row->kind, DS_ANS_LOCKED);
+        if (why != DS_TAKE_OK) { InterlockedIncrement(&c.negNoTake[why]); return false; }
+        a->negWould = true;
+        if (negMode != 2 || mode != 1 || DsCheckDue(&g_dsCheckSeq, c.checkN)) {
+            InterlockedIncrement(&c.negWould);
+            return false;  // shadow (negMode == 1), DoorShare shadow (mode == 2), or sampled check: DsAfter compares
+        }
+        a->row = NULL, a->negWould = false, a->ans = DS_ANS_LOCKED;
+        InterlockedIncrement(&c.negHits);
+        return true;
+    }
     a->row = row;
     // household, selected and unknown scope: only with DoorShareHousehold, or where [Experimental] HouseholdToo lifts the rule
     const bool hhOk = t_hcScope != 2 && t_hcScope != 3 && (c.household != 0 || !HhExempt(true));
     const int why = DsMayTake((uint32_t)t_dsBits, k9[2], k9[3], t_hcScope, hhOk ? 1 : 0, row->kind);
     if (why != DS_TAKE_OK) { InterlockedIncrement(&c.noTake[why]); return false; }
     if (mode != 1 || DsCheckDue(&g_dsCheckSeq, c.checkN)) return false;  // shadow, or this one is asked anyway (DsAfter compares)
-    a->row = NULL;
+    a->row = NULL, a->ans = DS_ANS_UNLOCKED;
     InterlockedIncrement(&c.hits);
     return true;
 }
@@ -182,9 +208,9 @@ static void DsAfter(const DsAsk* a, const DWORD* key, DWORD r, LONG us) {
     InterlockedExchangeAdd64(&c.liveUs, us);
     const uint32_t* k9 = (const uint32_t*)key;
     const int cls = DsClassOf((uint32_t)t_dsBits, k9[2], k9[3]);
-    if (a->row && DsKindFor(cls, a->row->kind)) {  // a valid row and a router it speaks for: the live answer must be "unlocked" too
+    if (a->row && a->row->ans == DS_ANS_UNLOCKED && DsKindFor(cls, a->row->kind)) {  // a valid unlocked row and a router it speaks for
         InterlockedIncrement(&c.checks);
-        if (r != 2) {
+        if (r != DS_ANS_UNLOCKED) {
             InterlockedIncrement(&c.mismatch);
             if (c.mode == 1) {
                 c.mode = 0;
@@ -195,19 +221,40 @@ static void DsAfter(const DsAsk* a, const DWORD* key, DWORD r, LONG us) {
                     "%04lX %04lX %02lX, scope %ld", r, (LONG)a->row->kind, DsUs(a->now - a->row->t) / 1000, (LONG)cls, key[0], key[1], key[2],
                     key[3], key[4], key[5], key[6], key[7], key[8], t_hcScope);
         }
+    } else if (a->row && a->row->ans == DS_ANS_LOCKED && a->negWould) {  // a valid locked row eligible for this NPC router
+        if (r == DS_ANS_LOCKED) {
+            InterlockedIncrement(&c.negAgree);
+        } else {
+            InterlockedIncrement(&c.negDisagree);
+            if (c.negMode == 2) {
+                c.negMode = 0;
+                Log("FAIL door share neg: a shared locked answer differed from the live ask: DoorShareNeg off for this session");
+            }
+            if (InterlockedIncrement(&g_dsFailLog) <= 20)
+                Log("door share neg check: live answer %lu, row locked (kind %ld, %ld ms old), class %ld, key %08lX %08lX %08lX %08lX %08lX %08lX "
+                    "%04lX %04lX %02lX, scope %ld", r, (LONG)a->row->kind, DsUs(a->now - a->row->t) / 1000, (LONG)cls, key[0], key[1], key[2],
+                    key[3], key[4], key[5], key[6], key[7], key[8], t_hcScope);
+        }
     }
-    const LONG kind = g_dsNoteKind;
-    const bool noted = (uint32_t)g_dsNoteHash == DsNoteHashKey(k9) && DsNoteFor(cls, (int)kind);
-    if (r == 2 && noted) {
-        DsPut(&g_dsTab, a->k7, &a->gen, a->deleg, a->now, (int)kind);
+    const LONG rawNote = g_dsNoteKind;
+    const int kind = (int)(rawNote & 0xFF);
+    const bool noteLocked = (rawNote & DS_NOTE_LOCKED) != 0;
+    const bool hashOk = (uint32_t)g_dsNoteHash == DsNoteHashKey(k9) && DsNoteFor(cls, kind);
+    if (r == DS_ANS_UNLOCKED && hashOk && !noteLocked) {
+        DsPutAns(&g_dsTab, a->k7, &a->gen, a->deleg, a->now, kind, DS_ANS_UNLOCKED);
         InterlockedIncrement(&c.puts[kind]);
         return;
     }
-    InterlockedIncrement(r != 2 ? &c.liveLocked : cls != DS_CLS_NONE ? &c.liveNoNote : &c.liveOther);
+    if (r == DS_ANS_LOCKED && c.negMode != 0 && hashOk && noteLocked && (t_hcScope == 2 || t_hcScope == 3)) {
+        DsPutAns(&g_dsTab, a->k7, &a->gen, a->deleg, a->now, kind, DS_ANS_LOCKED);
+        InterlockedIncrement(&c.negPuts[kind]);
+        return;
+    }
+    InterlockedIncrement(r != DS_ANS_UNLOCKED ? &c.liveLocked : cls != DS_CLS_NONE ? &c.liveNoNote : &c.liveOther);
     // a class router got an answer this table may not keep: a row that speaks for its class goes (a router in no class, or a
-    // row for the other class only, says nothing about it)
+    // row for the other class only, says nothing about it; a household Sim passing a non-household lock leaves the NPC row)
     DsRow* const old = cls != DS_CLS_NONE ? DsPeek(&g_dsTab, a->k7) : NULL;
-    if (old && DsKindFor(cls, old->kind)) {
+    if (old && DsKindFor(cls, old->kind) && (old->ans != DS_ANS_LOCKED || t_hcScope == 2 || t_hcScope == 3)) {
         old->kind = DS_KIND_NONE;
         InterlockedIncrement(&c.drops);
     }
@@ -264,6 +311,12 @@ static void DsLogCounters() {
     Log("door share no class: asks of a job with no op 40 %ld, no description %ld, horse %ld, stray %ld, tomb mummy %ld, proprietor %ld, "
         "service %ld, IgnoreDoorLocks %ld", c.whyAsks[DS_WHY_NOOP], c.whyAsks[DS_WHY_NODESC], c.whyAsks[DS_WHY_HORSE], c.whyAsks[DS_WHY_STRAY],
         c.whyAsks[DS_WHY_MUMMY], c.whyAsks[DS_WHY_PROPRIETOR], c.whyAsks[DS_WHY_SERVICE], c.whyAsks[DS_WHY_IGNORELOCKS]);
+    if (c.negMode || c.negHits || c.negWould || c.negPuts[DS_KIND_DOOR] || c.negPuts[DS_KIND_INERT] || c.negPuts[DS_KIND_NOACTOR])
+        Log("door share neg: mode %ld, hits %ld, would %ld (agree %ld, disagree %ld), puts %ld door + %ld inert + %ld no-actor, "
+            "not used: no class %ld, another Sim %ld, household / unknown scope %ld, player command %ld, other class %ld",
+            c.negMode, c.negHits, c.negWould, c.negAgree, c.negDisagree, c.negPuts[DS_KIND_DOOR], c.negPuts[DS_KIND_INERT],
+            c.negPuts[DS_KIND_NOACTOR], c.negNoTake[DS_NO_CLASS], c.negNoTake[DS_NO_SIM], c.negNoTake[DS_NO_SCOPE],
+            c.negNoTake[DS_NO_COMMAND], c.negNoTake[DS_NO_KIND]);
 }
 #endif
 
@@ -281,10 +334,13 @@ static void ApplyDoorShare(const wchar_t* ini, bool stubIn, bool genOk) {
     c.maxMs = Clamp((LONG)GetPrivateProfileIntW(L"RouteSnap", L"DoorShareMs", 60000, ini), 1, 3600000);
     c.checkN = Clamp((LONG)GetPrivateProfileIntW(L"RouteSnap", L"DoorShareCheck", 8, ini), 1, 1000);
     c.household = GetPrivateProfileIntW(L"RouteSnap", L"DoorShareHousehold", 0, ini) == 1 ? 1 : 0;
+    LONG negMode = (LONG)GetPrivateProfileIntW(L"RouteSnap", L"DoorShareNeg", 0, ini);
+    if (negMode < 0 || negMode > 2) { Log("SKIP door share neg: DoorShareNeg=%ld is not 0, 1 or 2", negMode); negMode = 0; }
+    c.negMode = negMode;
     g_dsTicks = g_qpf.QuadPart * c.maxMs / 1000;
     c.ready = 1;
     c.mode = mode;
-    Log("OK   door share: DoorShare=%ld (%s), rows confirmed within %ld ms, 1 in %ld asked anyway, household %ld; stamps per portal "
+    Log("OK   door share: DoorShare=%ld (%s), DoorShareNeg=%ld, rows confirmed within %ld ms, 1 in %ld asked anyway, household %ld; stamps per portal "
         "owner, per lot and global; acts once ts3fixes doorgen is armed and ts3fixes doorshare sends classes (ops 40 / 41)", mode,
-        mode == 1 ? "answers shared by class" : "shadow: ask and compare", c.maxMs, c.checkN, c.household);
+        mode == 1 ? "answers shared by class" : "shadow: ask and compare", c.negMode, c.maxMs, c.checkN, c.household);
 }

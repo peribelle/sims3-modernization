@@ -121,14 +121,34 @@ static void TestDsCore() {
     static DsSeen seen;
     memset(&seen, 0, sizeof(seen));
     assert(DsSeenAdd(&seen, 77) == 1 && DsSeenAdd(&seen, 77) == 0 && DsSeenAdd(&seen, 78) == 1 && seen.n == 2);
+
+    // docs/871: negative ("locked") row storage, strict household exemption, and negMode stamp scopes
+    memset(&t, 0, sizeof(t));
+    memset(&st, 0, sizeof(st));
+    DsGenOf(&st, k7, &g);
+    DsPutAns(&t, k7, &g, 0x100, 1000, DS_KIND_DOOR, DS_ANS_LOCKED);
+    assert(DsFind(&t, k7, &g, 0x100, 1000, 500, &row) == DS_VALID && row && row->kind == DS_KIND_DOOR && row->ans == DS_ANS_LOCKED);
+    DsPutAns(&t, k7, &g, 0x100, 1100, DS_KIND_NOACTOR, DS_ANS_LOCKED);  // same ans: no-actor only confirms
+    assert(DsFind(&t, k7, &g, 0x100, 1100, 500, &row) == DS_VALID && row->kind == DS_KIND_DOOR && row->ans == DS_ANS_LOCKED);
+    DsPutAns(&t, k7, &g, 0x100, 1200, DS_KIND_NOACTOR, DS_ANS_UNLOCKED);  // different ans: replaces
+    assert(DsFind(&t, k7, &g, 0x100, 1200, 500, &row) == DS_VALID && row->kind == DS_KIND_NOACTOR && row->ans == DS_ANS_UNLOCKED);
+    assert(DsMayTakeAns(bits, 0xA0A0, 0xB0B0, 2, 0, DS_KIND_DOOR, DS_ANS_LOCKED) == DS_TAKE_OK);
+    assert(DsMayTakeAns(bits, 0xA0A0, 0xB0B0, 3, 0, DS_KIND_DOOR, DS_ANS_LOCKED) == DS_TAKE_OK);
+    assert(DsMayTakeAns(bits, 0xA0A0, 0xB0B0, 1, 1, DS_KIND_DOOR, DS_ANS_LOCKED) == DS_NO_SCOPE);  // strict hh exemption even with household=1
+    assert(DsMayTakeAns(bits, 0xA0A0, 0xB0B0, 0, 1, DS_KIND_DOOR, DS_ANS_LOCKED) == DS_NO_SCOPE);
+    assert(DsMayTakeAns(bits | DS_C_COMMAND, 0xA0A0, 0xB0B0, 2, 0, DS_KIND_DOOR, DS_ANS_LOCKED) == DS_NO_COMMAND);
+    assert(DsMayTakeAns(DS_WHY_IGNORELOCKS << DS_C_SIMSHIFT, 0xA0A0, 0xB0B0, 2, 0, DS_KIND_DOOR, DS_ANS_LOCKED) == DS_NO_CLASS);
+    assert(DsSrcScopeNeg(DS_SRC_FIRE, 0, 0) == DS_SC_NONE && DsSrcScopeNeg(DS_SRC_FIRE, 0, 1) == DS_SC_GLOBAL);
+    assert(DsSrcScopeNeg(DS_SRC_FIREBUFF, 0, 0) == DS_SC_NONE && DsSrcScopeNeg(DS_SRC_FIREBUFF, 0, 2) == DS_SC_GLOBAL);
+    assert(DsSrcScopeNeg(DS_SRC_HOUSEHOLD, 0, 0) == DS_SC_NONE && DsSrcScopeNeg(DS_SRC_HOUSEHOLD, 0, 1) == DS_SC_GLOBAL);
 }
 
 // one door ask of the worker through DsBefore / DsAfter; live = the answer a host call would give, noted = ts3fixes' note kind
-// for it (0 = none). Returns the answer the stub would return and *asked = a host call was made.
+// for it (0 = none; OR with DS_NOTE_LOCKED for a locked note). Returns the answer the stub would return and *asked = a host call was made.
 static DWORD DsTestAsk(const DWORD* key, LONGLONG now, DWORD live, DWORD noted, bool* asked) {
     DsAsk a = {};
     *asked = false;
-    if (ts3native_doorshare.mode && DsBefore(key, 0x100, now, &a)) return 2;
+    if (ts3native_doorshare.mode && DsBefore(key, 0x100, now, &a)) return a.ans;
     *asked = true;
     DsLive(&a);
     if (noted) DsNoteOp(DsNoteHashKey((const uint32_t*)key), noted);  // the sim thread, inside the served call
@@ -295,6 +315,88 @@ static void TestDoorShare() {
     assert(DsClassTake(0x25000001) == bitsA && DsClassTake(0x25000001) == 0 && DsClassTake(0) == 0);
     c.mode = 0;
     assert(DsClassOp(0x25000001, 1) == 0);
+
+    // --- docs/871: DoorShareNeg (negative "locked" class-shared caching) ---
+    DWORD kl[9] = {0x11, 0x22, 0xA0A0, 0xB0B0, 0x77, 0x88, 5, 6, 0};   // Sim A at a locked door
+    DWORD klB[9] = {0x11, 0x22, 0xC0C0, 0xD1D7, 0x77, 0x88, 5, 6, 0};  // Sim B at the same locked door
+    DWORD doorNeg[3] = {0, 0x77, 0x88};
+    c.mode = 1, c.negMode = 0, c.checkN = 1000, c.household = 0;
+    t_hcScope = 2, t_dsBits = bitsA;
+    // negMode=0: zero behavior change; locked note is ignored and nothing is cached
+    assert(DsTestAsk(kl, 8000, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked);
+    assert(!c.negPuts[DS_KIND_DOOR] && !c.negHits && !c.negWould);
+    t_dsBits = bitsB;
+    assert(DsTestAsk(klB, 8010, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked && !c.negHits && !c.negWould);
+
+    // negMode=1 (shadow): caches locked row, never serves, counts would/agree/disagree
+    c.negMode = 1;
+    t_hcScope = 2, t_dsBits = bitsA;
+    assert(DsTestAsk(kl, 8100, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked && c.negPuts[DS_KIND_DOOR] == 1);
+    t_hcScope = 3, t_dsBits = bitsB;
+    assert(DsTestAsk(klB, 8110, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked);
+    assert(c.negHits == 0 && c.negWould == 1 && c.negAgree == 1 && c.negDisagree == 0 && c.negMode == 1);
+    // shadow disagree: live returns unlocked (2), negDisagree increments, shadow stays on (negMode == 1)
+    assert(DsTestAsk(klB, 8120, DS_ANS_UNLOCKED, 0, &asked) == DS_ANS_UNLOCKED && asked);
+    assert(c.negWould == 2 && c.negAgree == 1 && c.negDisagree == 1 && c.negMode == 1);
+
+    // negMode=2 (serve): serves DS_ANS_LOCKED (1) for NPC scope 2/3, separate from unlocked rows
+    c.negMode = 2;
+    t_hcScope = 2, t_dsBits = bitsA;
+    assert(DsTestAsk(ka, 8200, DS_ANS_UNLOCKED, DS_KIND_DOOR, &asked) == DS_ANS_UNLOCKED && asked);
+    assert(DsTestAsk(kl, 8200, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked);
+    t_hcScope = 3, t_dsBits = bitsB;
+    const LONG hitsBefore = c.hits;
+    assert(DsTestAsk(kb, 8210, DS_ANS_LOCKED, 0, &asked) == DS_ANS_UNLOCKED && !asked && c.hits == hitsBefore + 1);  // unlocked row -> 2
+    assert(DsTestAsk(klB, 8210, DS_ANS_UNLOCKED, 0, &asked) == DS_ANS_LOCKED && !asked && c.negHits == 1);           // locked row -> 1
+
+    // strict household exemption: household (1) and unknown (0) scope NEVER take locked row even with DoorShareHousehold=1,
+    // and a household Sim passing its own SelectedHousehold door (live 2) neither disagrees nor drops the NPC locked row
+    c.household = 1;
+    for (LONG s = 0; s <= 1; s++) {
+        t_hcScope = s, t_dsBits = bitsB;
+        assert(DsTestAsk(klB, 8220 + s, DS_ANS_UNLOCKED, 0, &asked) == DS_ANS_UNLOCKED && asked);
+        assert(c.negNoTake[DS_NO_SCOPE] == s + 1 && c.negHits == 1 && c.negDisagree == 1 && c.negMode == 2);
+    }
+    c.household = 0;
+    // player command and non-ordinary overrides (IgnoreDoorLocks, service, proprietor, stray) never take locked row
+    t_hcScope = 2, t_dsBits = bitsB | DS_C_COMMAND;
+    assert(DsTestAsk(klB, 8230, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked && c.negNoTake[DS_NO_COMMAND] == 1);
+    const LONG whys[4] = {DS_WHY_IGNORELOCKS, DS_WHY_SERVICE, DS_WHY_PROPRIETOR, DS_WHY_STRAY};
+    for (int i = 0; i < 4; i++) {
+        t_dsBits = whys[i] << DS_C_SIMSHIFT;
+        assert(DsTestAsk(klB, 8240 + i, DS_ANS_UNLOCKED, 0, &asked) == DS_ANS_UNLOCKED && asked && c.negNoTake[DS_NO_CLASS] == i + 1);
+    }
+    // NPC row is still intact after household / command / override asks
+    t_hcScope = 3, t_dsBits = bitsB;
+    assert(DsTestAsk(klB, 8250, DS_ANS_UNLOCKED, 0, &asked) == DS_ANS_LOCKED && !asked && c.negHits == 2);
+
+    // stamp invalidation on negative rows: owner (lock), lot (hidden), global (world), fire, household
+    for (int ev = 0; ev < 5; ev++) {
+        switch (ev) {
+            case 0: DsSrcBump(DS_SRC_LOCK, DsIdHash(0x77, 0x88)); break;
+            case 1: DsSrcBump(DS_SRC_HIDDEN, DsIdHash(0x11, 0x22)); break;
+            case 2: DsWevBump(7); break;
+            case 3: DsSrcBump(DS_SRC_FIRE, 0); break;
+            default: DsSrcBump(DS_SRC_HOUSEHOLD, 0); break;
+        }
+        assert(DsTestAsk(klB, 8300 + ev, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked);
+        assert(DsTestAsk(klB, 8300 + ev, DS_ANS_UNLOCKED, 0, &asked) == DS_ANS_LOCKED && !asked);
+    }
+    assert(c.negHits == 2 + 5);
+    // another door's lock bump does not invalidate klB
+    DsIcBump(4, doorId);
+    assert(DsTestAsk(klB, 8310, DS_ANS_UNLOCKED, 0, &asked) == DS_ANS_LOCKED && !asked && c.negHits == 8);
+    // this door's portal IC invalidates klB
+    DsIcBump(4, doorNeg);
+    assert(DsTestAsk(klB, 8320, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked);
+
+    // sampled check in negMode=2: agree keeps negMode=2, disagree turns negMode=0
+    c.checkN = 1;
+    assert(DsTestAsk(klB, 8330, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked && c.negAgree == 2 && c.negMode == 2);
+    assert(DsTestAsk(klB, 8340, DS_ANS_UNLOCKED, 0, &asked) == DS_ANS_UNLOCKED && asked && c.negDisagree == 2 && c.negMode == 0);
+    // once negMode=0, even a re-written negative row is never served
+    c.checkN = 1000;
+    assert(DsTestAsk(klB, 8350, DS_ANS_LOCKED, DS_KIND_DOOR | DS_NOTE_LOCKED, &asked) == DS_ANS_LOCKED && asked && c.negHits == 8);
 
     memcpy((void*)&c, (const void*)&saved, sizeof(c));
     memcpy(&g_dsStamps, &savedStamps, sizeof(savedStamps));

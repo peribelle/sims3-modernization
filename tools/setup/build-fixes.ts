@@ -869,6 +869,7 @@ const TUNING_XML = `<?xml version="1.0" encoding="utf-8"?>
     <kUnseenLoopSkipStep value="False" />
     <kDoorGen value="True" />
     <kDoorShare value="False" />
+    <kDoorShareNeg value="False" />
     <kFglInBound value="False" />
     <kFglInBoundHousehold value="False" />
     <kFglInBoundShadow value="False" />

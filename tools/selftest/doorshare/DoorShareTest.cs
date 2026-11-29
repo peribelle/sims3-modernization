@@ -50,6 +50,23 @@ static class DoorShareTest
         Check(DoorShareCore.Kind(true, true, true, true, true, true) == DoorShareCore.kNone, "a door that is also one of those");
         Check(DoorShareCore.Kind(false, true, false, true, true, true) == DoorShareCore.kNone, "another handler on the lot (privacy, a mod)");
         Check(DoorShareCore.Kind(true, false, false, false, false, false) == DoorShareCore.kNone, "another callback on event 59");
+
+        // docs/871: negative ("locked") class-shared classification
+        Check(DoorShareCore.kNoteLocked == 0x100 && (DoorShareCore.kNoteLocked & 0xFF) == 0, "kNoteLocked matches native DS_NOTE_LOCKED");
+        Check(DoorShareCore.KindNeg(true, true, false, false, false, true, false, false, false, false, false) == DoorShareCore.kInert, "neg: inert portal locked by initialLocked");
+        Check(DoorShareCore.KindNeg(true, true, false, true, true, true, false, true, false, false, false) == DoorShareCore.kDoor, "neg: plain door initialLocked (checked before fire)");
+        Check(DoorShareCore.KindNeg(true, true, false, true, true, false, true, true, false, false, false) == DoorShareCore.kDoor, "neg: plain door hidden room (checked before fire)");
+        Check(DoorShareCore.KindNeg(true, true, false, true, true, false, false, true, true, false, false) == DoorShareCore.kDoor, "neg: plain Anybody door one-way room (checked before fire)");
+        Check(DoorShareCore.KindNeg(true, true, false, true, true, false, false, false, false, true, false) == DoorShareCore.kDoor, "neg: plain Nobody door without fire");
+        Check(DoorShareCore.KindNeg(true, true, false, true, true, false, false, false, false, false, true) == DoorShareCore.kDoor, "neg: active-household SelectedHousehold/SelectedActor lock without fire");
+        Check(DoorShareCore.KindNeg(true, true, false, true, true, false, false, true, false, true, false) == DoorShareCore.kNone, "neg: Nobody door during fire is NOT shared (pets / barn doors skip locks)");
+        Check(DoorShareCore.KindNeg(true, true, false, true, true, false, false, true, false, false, true) == DoorShareCore.kNone, "neg: active-household lock during fire is NOT shared");
+        Check(DoorShareCore.KindNeg(true, true, false, true, true, false, false, false, false, false, false) == DoorShareCore.kNone, "neg: OwnerList / VIPRoom / Pets / NPC-household lock is NOT shared");
+        Check(DoorShareCore.KindNeg(true, true, false, true, false, false, false, false, false, true, false) == DoorShareCore.kNone, "neg: door with custom IsAllowedThrough is NOT shared");
+        Check(DoorShareCore.KindNeg(true, true, true, false, false, true, false, false, false, false, false) == DoorShareCore.kNone, "neg: special portal (elevator, ladder, ...) is NOT shared");
+        Check(DoorShareCore.KindNeg(false, true, false, true, true, false, false, false, false, true, false) == DoorShareCore.kNone, "neg: impure lot handler is NOT shared");
+        Check(DoorShareCore.KindNeg(true, false, false, true, true, false, false, false, false, true, false) == DoorShareCore.kNone, "neg: impure event 59 callback is NOT shared");
+
         Console.WriteLine(sFails == 0 ? "doorshare selftest: ok" : "doorshare selftest: " + sFails + " FAIL");
         Environment.Exit(sFails == 0 ? 0 : 1);
     }

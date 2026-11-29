@@ -6,6 +6,7 @@ namespace Ts3Fixes
     public static class DoorShareCore
     {
         public const int kNone = 0, kDoor = 1, kInert = 2, kNoActorOnly = 3;        // DS_KIND_*
+        public const int kNoteLocked = 0x100;                                       // DS_NOTE_LOCKED (op 41 hi bit, docs/871)
         public const int kOrdinary = 1, kCommand = 2, kNoActor = 4, kSimShift = 3;  // DS_C_*
         // why a follower is in no class (op 40 carries it in the fold's place, for ts3native's count): DS_WHY_*
         public const int kWhyNoDesc = 1, kWhyHorse = 2, kWhyStray = 3, kWhyMummy = 4, kWhyProprietor = 5, kWhyService = 6, kWhyIgnoreLocks = 7;
@@ -96,6 +97,26 @@ namespace Ts3Fixes
             if (!lotPure || !worldPure || special) return kNone;
             if (!isDoor) return kInert;
             return commonRule && lockAnybody ? kDoor : kNone;
+        }
+
+        // docs/871: what a "locked" (1) answer depends on once the Sim is ordinary and NOT in the active household, the lot
+        // runs the game's handler alone and event 59 has the game's callback alone:
+        //  - special portals (pole, stall, jump, elevator, diving board, ladder): never shared
+        //  - non-Door inert portal: handler has no rule; locked came from initialLocked (in key): kInert
+        //  - plain Door (CommonDoor.IsAllowedThrough):
+        //      * initialLocked, hiddenRoom, or lockAnybody (one-way room): Sim-independent, checked before fire
+        //      * !fireOnLot && (lockNobody || lockActiveHh): Nobody blocks all ordinary Sims; SelectedHousehold /
+        //        SelectedActor owned by the active household blocks all non-household ordinary Sims (scope 2/3)
+        //      * OwnerList, VIPRoom, Pets, NPC-household lock, custom IsAllowedThrough, or fire on lot: kNone
+        public static int KindNeg(bool lotPure, bool worldPure, bool special, bool isDoor, bool commonRule,
+            bool initialLocked, bool hiddenRoom, bool fireOnLot, bool lockAnybody, bool lockNobody, bool lockActiveHh)
+        {
+            if (!lotPure || !worldPure || special) return kNone;
+            if (!isDoor) return kInert;
+            if (!commonRule) return kNone;
+            if (initialLocked || hiddenRoom || lockAnybody) return kDoor;
+            if (!fireOnLot && (lockNobody || lockActiveHh)) return kDoor;
+            return kNone;
         }
     }
 }
