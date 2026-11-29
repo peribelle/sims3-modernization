@@ -259,6 +259,7 @@ static int __cdecl RtEnter(int i, DWORD* slot) {
             if (enforce && !job) {  // a new or vanishing world: no async START before a plan has learned its lock
                 g_rgLock = NULL;
                 if (s.addr == TS3A(0x00829410)) InterlockedExchange(&k.rtClosing, 0);
+                RqClear();
             }
             break;
         case RT_STEER:  // outermost only: a nested call keeps the outer caller as the key
@@ -274,6 +275,7 @@ static int __cdecl RtEnter(int i, DWORD* slot) {
             InterlockedExchange(&k.rtClosing, 1);
             InterlockedIncrement(&k.vfRtClosingDrains);
             RtWaitJob(&k.vfRtDrainWaitUs, 0x02000000 | RT_CLOSING);
+            RqClear();
             break;
     }
     // #6: refuse START and hold queued jobs until the call returns, then wait for a running job

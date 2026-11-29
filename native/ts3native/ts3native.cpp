@@ -4166,6 +4166,13 @@ static bool PfBefore(LONG mode, LONG aPf, DWORD aSeq, LONG bPf, DWORD bSeq) {
     if (mode == 1 && aPf != bPf) return aPf != 0;
     return (LONG)(aSeq - bSeq) < 0;
 }
+// docs/874 [RouteAsync] PriorityLanes (routequeue.cpp): 3-lane priority queue + fair aging + canceled-head pruning (default 0)
+static void ApplyRouteQueue(const wchar_t* ini);
+static void RqClear();
+static void RqEnqueueAndPublish(AsyncJob* j);
+static DWORD RqOnCancel(DWORD handle, DWORD seq);
+static AsyncJob* RqPickAsyncJob();
+static void RqShadowObserve(const AsyncJob* j);
 #include "crashev.h"  // docs/186 §8: [CrashForensics] OurEvents ring (CeRec), recorded by the feature files below
 // routegate.cpp / rtsites.cpp: guarded routing calls open now on threads other than the worker (gate leaves, quadtree
 // mutators, destroys, saves). The worker does not start a job while > 0: it sets A_RUNNING, then reads this, and backs
@@ -4803,19 +4810,22 @@ static void ServeAsync() {
     Ts3nCounters& k = ts3native_counters;
     static const DWORD kInfinite = 0xFFFFFFFF;
     for (;;) {
-        AsyncJob* j = NULL;
+        AsyncJob* j = RqPickAsyncJob();  // docs/874: active mode only (NULL in off/shadow or when ring empty)
         const LONG pfMode = g_pfMode;
         int passed = 0;  // PlayerFirst: unmarked queued jobs older than the marked one picked
-        for (int i = 0; i < kJobs; i++)
-            if (g_jobs[i].state == J_QUEUED && (!j || PfBefore(pfMode, g_jobs[i].pf, g_jobs[i].seq, j->pf, j->seq))) j = &g_jobs[i];
-        if (j && pfMode == 1 && j->pf)
+        if (!j) {
             for (int i = 0; i < kJobs; i++)
-                passed += g_jobs[i].state == J_QUEUED && !g_jobs[i].pf && (LONG)(g_jobs[i].seq - j->seq) < 0;
-        if (passed) {
-            const LONG n = InterlockedIncrement(&g_pfJumps);
-            InterlockedExchangeAdd(&g_pfAhead, passed);
-            if ((n & (n - 1)) == 0)  // 1, 2, 4, ...: a trail, not a line per job
-                Log("route async: PlayerFirst: job %08lX ran ahead of %d older queued job(s); jumps %ld, jobs passed %ld", j->handle, passed, n, g_pfAhead);
+                if (g_jobs[i].state == J_QUEUED && (!j || PfBefore(pfMode, g_jobs[i].pf, g_jobs[i].seq, j->pf, j->seq))) j = &g_jobs[i];
+            if (j && pfMode == 1 && j->pf)
+                for (int i = 0; i < kJobs; i++)
+                    passed += g_jobs[i].state == J_QUEUED && !g_jobs[i].pf && (LONG)(g_jobs[i].seq - j->seq) < 0;
+            if (passed) {
+                const LONG n = InterlockedIncrement(&g_pfJumps);
+                InterlockedExchangeAdd(&g_pfAhead, passed);
+                if ((n & (n - 1)) == 0)  // 1, 2, 4, ...: a trail, not a line per job
+                    Log("route async: PlayerFirst: job %08lX ran ahead of %d older queued job(s); jumps %ld, jobs passed %ld", j->handle, passed, n, g_pfAhead);
+            }
+            RqShadowObserve(j);  // docs/874: shadow mode only (no-op in off/active)
         }
         if (!j) {
             g_p4Phase = 2;
@@ -5501,7 +5511,8 @@ static void NoteDrop(const AsyncJob* j) {
 // Owner side: a queued job is taken back; a running one is waited for (its managed calls served); the result is thrown away.
 static void DropJob(AsyncJob* j) {
     if (InterlockedCompareExchange(&j->state, J_FREE, J_PEND) == J_PEND) return;  // parked, never queued: nothing to drop
-    if (InterlockedCompareExchange(&j->state, J_FREE, J_QUEUED) == J_QUEUED) { NoteDrop(j); return; }
+    const DWORD h = j->handle, seq = j->seq;
+    if (InterlockedCompareExchange(&j->state, J_FREE, J_QUEUED) == J_QUEUED) { RqOnCancel(h, seq); NoteDrop(j); return; }
     WaitJobDone(j, SW_DROP);
     if (j->state == J_DONE) NoteDrop(j);
     InterlockedExchange(&j->state, J_FREE);
@@ -5512,6 +5523,7 @@ static void DropAllJobs() {
     if (GetCurrentThreadId() != g_async.owner) return;
     for (int i = 0; i < kJobs; i++)
         if (g_jobs[i].state != J_FREE) DropJob(&g_jobs[i]);
+    RqClear();
 }
 
 // v35 (docs/60 §2.3): why a Mode 1 plan ran synchronously on the sim thread. START and READY note the reason for their
@@ -6003,7 +6015,7 @@ static bool JobQueue(AsyncJob* j, DWORD handle, int kind, const float* pt, bool 
     if (j->af) InterlockedIncrement(&k.afStarted[kind - 1]);
     if (pt) memcpy(j->pt, pt, sizeof(j->pt));
     P4OnStart(j);
-    InterlockedExchange(&j->state, J_QUEUED);
+    RqEnqueueAndPublish(j);  // docs/874: push into priority ring + publish J_QUEUED under RqLock (lock-free when PriorityLanes=0)
     LONG queued = 0;
     for (int i = 0; i < kJobs; i++) queued += g_jobs[i].state == J_QUEUED || g_jobs[i].state == J_RUNNING;
     Max(&k.asyncQueueMax, queued);
@@ -6510,6 +6522,7 @@ static int ReadRouteAsync(const wchar_t* ini) {
     g_rlOn = Clamp(GetPrivateProfileIntW(L"RouteAsync", L"ReplanLog", 0, ini), 0, 1);  // docs/261 §6 L1, read by ts3fixes (q 10)
     Log("route async: ReplanLog=%d (docs/261, ts3fixes replanlog lines)", g_rlOn);
     ReadPlanDeadline(ini);  // docs/164 §7 (plandeadline.cpp): PlanDeadlineMs / PlanDeadlineOwnMs / FailMemo
+    ApplyRouteQueue(ini);   // docs/874 (routequeue.cpp): PriorityLanes / PriorityBurst (default 0)
     return Clamp(GetPrivateProfileIntW(L"RouteAsync", L"Mode", 1, ini), 0, 1);
 }
 
@@ -6893,6 +6906,7 @@ static bool CostStubsWanted(bool routeBudget, int asyncMode) {
 #include "routespeed.cpp"  // docs/663: [RouteSpeed] NeighbourMemo (after routesnap.cpp: g_snTreeSeq; plandeadline.cpp: t_pd.scope)
 #include "smoothcut.cpp"   // docs/676 §15: [WorldPrecompute] SmoothCut (no dependencies beyond the helpers above)
 #include "doorshare.cpp"   // docs/674: [RouteSnap] DoorShare (before hostcalls.cpp: the door stub calls it)
+#include "routequeue.cpp"  // docs/874: [RouteAsync] PriorityLanes + PriorityBurst (default off)
 #include "hostcalls.cpp"
 #include "lanea.cpp"  // docs/321 §10 [LaneA] CP-3/CP-4 consumers of the lot hub (after autshadow, snap, replandedupe, earlyout, hostcalls)
 #include "fgrender.cpp"  // docs/162 §7: [Harness] ForegroundRender (TEST ONLY)

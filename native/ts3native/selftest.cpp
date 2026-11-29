@@ -13483,6 +13483,7 @@ static void TestP5() {
 #include "epro-test.h"      // TestEditPathRO ([EditPathRO], docs/670 §8)
 #include "connro-test.h"    // TestConnRoomsRO ([ConnRoomsRO], docs/670 §15)
 #include "doorshare-test.h"   // TestDoorShare ([RouteSnap] DoorShare, docs/674)
+#include "routequeue-test.h"  // TestRouteQueue ([RouteAsync] PriorityLanes, docs/874)
 #include "smoothcut-test.h"   // TestSmoothCut ([WorldPrecompute] SmoothCut, docs/676 §15)
 #include "plancand-test.h"  // TestPlanCand ([RouteAsync] CandidateCut / WaterGoalCheck, CandidateSplit, docs/644)
 #include "gate0ro-test.h"     // TestGate0Ro ([Gate0RO], docs/152 §G1)
@@ -15100,6 +15101,7 @@ int main(int argc, char** argv) {
     TestEditPathRO();  // docs/670 §8
     TestConnRoomsRO();  // docs/670 §15
     TestDoorShare();   // docs/674
+    TestRouteQueue();  // docs/874
     TestSmoothCut();   // docs/676 §15
     TestPlanCand();   // docs/644
     TestUncutCeil();   // docs/264: [RouteAsync] KdUncutCeilMs
