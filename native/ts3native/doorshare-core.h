@@ -153,12 +153,14 @@ static inline int DsFind(DsTable* t, const uint32_t* k7, const DsGen* gen, uint3
     *out = r;
     return DS_VALID;
 }
+static inline int DsKindForAns(int cls, int kind, int ans);
 // a live answer ts3fixes marked as shareable: the key's row is written or refreshed (one row a key; a full set loses its
-// oldest row). A no-actor note on a row that still holds with the same answer as a door or inert row only confirms it: that
+// oldest row). A no-actor note on a row that still holds with the same answer and speaks for no-actor only confirms it: that
 // row serves both classes.
 static inline void DsPutAns(DsTable* t, const uint32_t* k7, const DsGen* gen, uint32_t deleg, int64_t now, int kind, int ans) {
     DsRow* w = DsPeek(t, k7);
-    if (w && kind == DS_KIND_NOACTOR && w->kind != DS_KIND_NOACTOR && w->ans == ans && DsGenSame(&w->gen, gen) && w->deleg == deleg) {
+    if (w && kind == DS_KIND_NOACTOR && w->kind != DS_KIND_NOACTOR && w->ans == ans &&
+        DsKindForAns(DS_CLS_NOACTOR, w->kind, w->ans) && DsGenSame(&w->gen, gen) && w->deleg == deleg) {
         w->t = now;
         return;
     }
@@ -188,6 +190,15 @@ static inline int DsKindFor(int cls, int kind) {
     if (cls == DS_CLS_NOACTOR) return kind > DS_KIND_NONE && kind < DS_KINDS;
     return cls == DS_CLS_ORDINARY && (kind == DS_KIND_DOOR || kind == DS_KIND_INERT);
 }
+// docs/871: a DS_KIND_DOOR locked row only speaks for DS_CLS_ORDINARY (Sim.OnPortalPathPlan does not run for no-actor
+// routers, so a door locked by CommonDoor.IsAllowedThrough is still unlocked for a no-actor router when initialLocked == 0).
+static inline int DsKindForAns(int cls, int kind, int ans) {
+    if (cls == DS_CLS_NOACTOR) {
+        if (ans == DS_ANS_LOCKED) return kind == DS_KIND_NOACTOR || kind == DS_KIND_INERT;
+        return kind > DS_KIND_NONE && kind < DS_KINDS;
+    }
+    return cls == DS_CLS_ORDINARY && (kind == DS_KIND_DOOR || kind == DS_KIND_INERT);
+}
 // the kind a live answer may be stored as: the note's kind must be one the asking class can produce
 static inline int DsNoteFor(int cls, int kind) {
     return cls == DS_CLS_NOACTOR ? kind == DS_KIND_NOACTOR : DsKindFor(cls, kind);
@@ -198,22 +209,23 @@ static inline int DsWhyOf(uint32_t bits) {
     const uint32_t w = bits >> DS_C_SIMSHIFT;
     return w < DS_WHYS ? (int)w : DS_WHY_NOOP;
 }
-// May the running job take a valid row of this kind for an ask about router (simLo, simHi)? bits = op 40's value for the
-// job's route. scope: 0 unknown, 1 household or selected, 2 unseen, 3 seen NPC. household = [RouteSnap] DoorShareHousehold or
-// [Experimental] HouseholdToo. A player command of the selected Sim always asks.
-static inline int DsMayTake(uint32_t bits, uint32_t simLo, uint32_t simHi, int scope, int household, int kind) {
+// May the running job take a valid row of this kind and answer for an ask about router (simLo, simHi)? bits = op 40's value
+// for the job's route. scope: 0 unknown, 1 household or selected, 2 unseen, 3 seen NPC. household = [RouteSnap]
+// DoorShareHousehold or [Experimental] HouseholdToo. A player command of the selected Sim always asks.
+// docs/871: negative ("locked") rows strictly exempt household, selected and unknown scope even when DoorShareHousehold or
+// [Experimental] HouseholdToo is on (a household member must never be falsely blocked by a non-household lock), and a
+// DS_KIND_DOOR locked row never speaks for DS_CLS_NOACTOR.
+static inline int DsMayTakeAns(uint32_t bits, uint32_t simLo, uint32_t simHi, int scope, int household, int kind, int ans) {
     if (!(bits & (DS_C_ORDINARY | DS_C_NOACTOR))) return DS_NO_CLASS;
     const int cls = DsClassOf(bits, simLo, simHi);
     if (cls == DS_CLS_NONE) return DS_NO_SIM;
-    if (!DsKindFor(cls, kind)) return DS_NO_KIND;
+    if (!DsKindForAns(cls, kind, ans)) return DS_NO_KIND;
     if (bits & DS_C_COMMAND) return DS_NO_COMMAND;
-    if (scope != 2 && scope != 3 && !household) return DS_NO_SCOPE;
+    if (scope != 2 && scope != 3 && (ans == DS_ANS_LOCKED || !household)) return DS_NO_SCOPE;
     return DS_TAKE_OK;
 }
-// docs/871: negative ("locked") rows strictly exempt household, selected and unknown scope even when DoorShareHousehold or
-// [Experimental] HouseholdToo is on (a household member must never be falsely blocked by a non-household lock).
-static inline int DsMayTakeAns(uint32_t bits, uint32_t simLo, uint32_t simHi, int scope, int household, int kind, int ans) {
-    return DsMayTake(bits, simLo, simHi, scope, ans == DS_ANS_LOCKED ? 0 : household, kind);
+static inline int DsMayTake(uint32_t bits, uint32_t simLo, uint32_t simHi, int scope, int household, int kind) {
+    return DsMayTakeAns(bits, simLo, simHi, scope, household, kind, DS_ANS_UNLOCKED);
 }
 
 // every nth valid answer is asked anyway (n <= 1: every one); *seq is the caller's running count

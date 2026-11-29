@@ -14,14 +14,15 @@ Written 2026-11-29. Extends `[RouteSnap] DoorShare` (`docs/674`) so class-wide `
 ### 1.2 Which locked answers are class-wide (`DoorShareCore.KindNeg`)
 An ask that returned `PortalLocked (1)` is marked shareable only when `Lot.mOnPortalPathPlanHandler` is `Sim.OnPortalPathPlan` alone, `World.mOnPortalLocked_Delegate` is `LotManager.PortalLockedCallback` alone, and:
 - **No-actor router** (`actor == null`, `DS_KIND_NOACTOR`): `Sim.OnPortalPathPlan` does nothing; locked came purely from `initialLocked` (in the key).
-- **Non-household ordinary Sim** (`DshWhy(actor) == 0`, not selectable, not `PlumbBob.SelectedActor`, not in `Household.ActiveHousehold`):
-  - **Inert portal** (`!special && !isDoor`, `DS_KIND_INERT`): handler names no rule; locked came purely from `initialLocked`.
+- **Non-household ordinary Sim** (`DshWhy(actor) == 0`, `!IsPlayerSim(actor)`):
+  - **Inert portal** (`!special && !isDoor && initialLocked`, `DS_KIND_INERT`): handler names no rule; locked came purely from `initialLocked`.
   - **Plain `Door` with `CommonDoor.IsAllowedThrough`** (`!special && isDoor && commonRule`, `DS_KIND_DOOR`):
     - `initialLocked == true`: locked in `Sim.OnPortalPathPlan` before `IsAllowedThrough`.
     - `lot.IsRoomHidden(from) || lot.IsRoomHidden(to)`: checked before fire and lock type; cleared by `DS_SRC_HIDDEN` (`lot` stamp).
     - `door.LockType == CommonDoor.tLock.Anybody`: the only remaining locked cause is `mOneWayDestinationRoomId`, checked before fire; cleared by `DS_SRC_LOCK` (`owner` stamp).
     - `!fireOnLot && (lockNobody || lockActiveHh)`: `CommonDoor.tLock.Nobody` locks every ordinary Sim; `SelectedHousehold` / `SelectedActor` whose `LockOwner.Household == Household.ActiveHousehold` locks every non-household ordinary Sim (scope 2/3).
-  - Never marked: `OwnerList`, `VIPRoom`, `Pets`, NPC-household `SelectedHousehold`/`SelectedActor`, custom `IsAllowedThrough` (`DoorSingleGender`, `Turnstile`), special portals (`FirefighterPole`, `IBoxStall`, `IHorseJump`, `ElevatorDoors`, `DivingBoard`, `Ladder`), or any lock-type-dependent door while `lot.FireManager != null && !lot.FireManager.NoFire`.
+  - Never marked: `OwnerList`, `VIPRoom`, `Pets`, NPC-household `SelectedHousehold`/`SelectedActor`, custom `IsAllowedThrough` (`DoorSingleGender`, `Turnstile`), special portals (`FirefighterPole`, `IBoxStall`, `IHorseJump`, `ElevatorDoors`, `DivingBoard`, `Ladder`), inert portals with `initialLocked == false`, or any lock-type-dependent door while `lot.IsFireOnLot()` is true.
+  - **No-actor class isolation (`DsKindForAns`):** a `DS_KIND_DOOR` locked row speaks only for `DS_CLS_ORDINARY`, never for `DS_CLS_NOACTOR` (since `Sim.OnPortalPathPlan` does not run for no-actor routers, a door locked by `CommonDoor.IsAllowedThrough` is still unlocked for a no-actor router when `initialLocked == 0`). No-actor routers may consume `DS_KIND_NOACTOR` and `DS_KIND_INERT` locked rows only.
 
 ### 1.3 Strict Household Exemption & Overrides
 - `DsMayTakeAns` forces `household = 0` for `DS_ANS_LOCKED` rows: scope `0` (unknown) and scope `1` (household/selected) **never** receive a cached negative answer, even when `DoorShareHousehold=1` or `[Experimental] HouseholdToo=1`.
@@ -35,6 +36,8 @@ Reuses 100% of `DsStamps` (`owner[2048]`, `lot[256]`, `global`):
 - `DS_SRC_LOTHANDLER`, `DS_SRC_HIDDEN`, IC 14 -> `lot` stamp.
 - World events (5, 7, 9, 0x0A, 0x0D, 0x0E), `OnExitBuildBuy` (IC 22), unknown sources -> `global` stamp.
 - `DsSrcScopeNeg`: when `negMode != 0`, `DS_SRC_FIRE`, `DS_SRC_FIREBUFF`, and `DS_SRC_HOUSEHOLD` also bump `global` (when `negMode == 0`, they remain `DS_SC_NONE` for zero behavior change).
+- **Active household switches (`DoorShare.cs`):** `DshCheckActiveHh()` tracks `sDshLastActiveHh` (reset on world load) in `DshRouteSend` and `DshNoteNeg` and calls `DoorGenBump(kSrcHousehold, 0)` whenever `Household.ActiveHousehold` changes.
+- **Runtime A/B toggle (`doorshare.cpp`):** `g_dsNegLast` tracks the last observed `negMode` (and clears on fire/household bumps while `negMode == 0`); any `0 -> nonzero` transition increments `g_dsStamps.global` before `DsGenOf`/`DsFind` so rows cached before an off window cannot survive stale across a `2 -> 0 -> 2` toggle.
 
 ## 2. Switches & Counters
 

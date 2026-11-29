@@ -54,6 +54,7 @@ static class DoorShareTest
         // docs/871: negative ("locked") class-shared classification
         Check(DoorShareCore.kNoteLocked == 0x100 && (DoorShareCore.kNoteLocked & 0xFF) == 0, "kNoteLocked matches native DS_NOTE_LOCKED");
         Check(DoorShareCore.KindNeg(true, true, false, false, false, true, false, false, false, false, false) == DoorShareCore.kInert, "neg: inert portal locked by initialLocked");
+        Check(DoorShareCore.KindNeg(true, true, false, false, false, false, false, false, false, false, false) == DoorShareCore.kNone, "neg: inert portal with initialLocked=false is NOT shared");
         Check(DoorShareCore.KindNeg(true, true, false, true, true, true, false, true, false, false, false) == DoorShareCore.kDoor, "neg: plain door initialLocked (checked before fire)");
         Check(DoorShareCore.KindNeg(true, true, false, true, true, false, true, true, false, false, false) == DoorShareCore.kDoor, "neg: plain door hidden room (checked before fire)");
         Check(DoorShareCore.KindNeg(true, true, false, true, true, false, false, true, true, false, false) == DoorShareCore.kDoor, "neg: plain Anybody door one-way room (checked before fire)");

@@ -78,6 +78,7 @@ static DsStamps g_dsStamps;          // moved by the sim thread (ICs, world even
 static DsSeen g_dsSeenSim, g_dsSeenDoor;
 static LONGLONG g_dsTicks;           // DoorShareMs in QPC ticks
 static long g_dsCheckSeq;            // worker only
+static volatile LONG g_dsNegLast;    // last negMode seen (0 -> nonzero bumps global so rows across an off gap expire)
 static volatile LONG g_dsNoteHash, g_dsNoteKind;  // sim thread writes inside the served call; the worker reads after it
 static volatile LONG g_dsFailLog;
 
@@ -121,7 +122,10 @@ static void DsSrcBump(int src, uint32_t idHash) {
     DoorShareCounters& c = ts3native_doorshare;
     if (!c.ready) return;
     InterlockedIncrement(&c.bumpSrc[src >= 0 && src < DS_SRC_SLOTS ? src : DS_SRC_UNKNOWN]);
-    DsBumpScope(DsSrcScopeNeg(src, idHash, (int)c.negMode), idHash);
+    const int negMode = (int)c.negMode;
+    if (!negMode && (src == DS_SRC_FIRE || src == DS_SRC_FIREBUFF || src == DS_SRC_HOUSEHOLD))
+        InterlockedExchange(&g_dsNegLast, 0);
+    DsBumpScope(DsSrcScopeNeg(src, idHash, negMode), idHash);
 }
 
 // UserDiag op 41 (sim thread, inside the managed handler of the ask being served): the answer just given is shareable
@@ -157,6 +161,9 @@ static bool DsBefore(const DWORD* key, DWORD deleg, LONGLONG now, DsAsk* a) {
     const int whyNot = DsWhyOf((uint32_t)t_dsBits);
     if (whyNot >= 0) InterlockedIncrement(&c.whyAsks[whyNot]);
     if (!ts3native_doorgen.armed) { InterlockedIncrement(&c.unarmed); return false; }  // ts3fixes reports no door changes
+    const LONG negMode = c.negMode;
+    if (negMode != g_dsNegLast && InterlockedExchange(&g_dsNegLast, negMode) == 0 && negMode != 0)
+        InterlockedIncrement((volatile LONG*)&g_dsStamps.global);
     a->on = true, a->deleg = deleg, a->now = now;
     DsGenOf(&g_dsStamps, a->k7, &a->gen);  // before the ask: a change during it leaves a row that no longer answers
     const DsRow* row = NULL;
@@ -171,7 +178,6 @@ static bool DsBefore(const DWORD* key, DWORD deleg, LONGLONG now, DsAsk* a) {
         return false;
     }
     if (row->ans == DS_ANS_LOCKED) {
-        const LONG negMode = c.negMode;
         if (!negMode) return false;
         a->row = row;
         // docs/871: strict household exemption: household, selected and unknown scope NEVER take a cached locked answer
@@ -254,7 +260,7 @@ static void DsAfter(const DsAsk* a, const DWORD* key, DWORD r, LONG us) {
     // a class router got an answer this table may not keep: a row that speaks for its class goes (a router in no class, or a
     // row for the other class only, says nothing about it; a household Sim passing a non-household lock leaves the NPC row)
     DsRow* const old = cls != DS_CLS_NONE ? DsPeek(&g_dsTab, a->k7) : NULL;
-    if (old && DsKindFor(cls, old->kind) && (old->ans != DS_ANS_LOCKED || t_hcScope == 2 || t_hcScope == 3)) {
+    if (old && DsKindForAns(cls, old->kind, old->ans) && (old->ans != DS_ANS_LOCKED || t_hcScope == 2 || t_hcScope == 3)) {
         old->kind = DS_KIND_NONE;
         InterlockedIncrement(&c.drops);
     }

@@ -112,7 +112,7 @@ namespace Ts3Fixes
             bool initialLocked, bool hiddenRoom, bool fireOnLot, bool lockAnybody, bool lockNobody, bool lockActiveHh)
         {
             if (!lotPure || !worldPure || special) return kNone;
-            if (!isDoor) return kInert;
+            if (!isDoor) return initialLocked ? kInert : kNone;
             if (!commonRule) return kNone;
             if (initialLocked || hiddenRoom || lockAnybody) return kDoor;
             if (!fireOnLot && (lockNobody || lockActiveHh)) return kDoor;

@@ -48,6 +48,7 @@ namespace Ts3Fixes
         static FieldInfo sDshLotHandlers, sDshWorldCb;
         static IntPtr sDshSimHandler, sDshLotMgrCb;
         static object sDshWorldOk;       // the event 59 delegate object last verified as the game's callback alone
+        static Household sDshLastActiveHh;  // last Household.ActiveHousehold seen; switch bumps doorgen kSrcHousehold
         static readonly Dictionary<ulong, object> sDshLotOk = new Dictionary<ulong, object>();  // lot id -> its verified handler list object
         static readonly Dictionary<Type, bool> sDshCommonRule = new Dictionary<Type, bool>();
         static readonly Type[] sDshCbArgs = { typeof(ulong), typeof(ulong), typeof(ulong), typeof(short), typeof(short), typeof(bool) };
@@ -87,7 +88,18 @@ namespace Ts3Fixes
             sDoorShareNegOn = false;
             sDoorShareNative = false;
             sDshWorldOk = null;
+            sDshLastActiveHh = null;
             sDshLotOk.Clear();
+        }
+
+        static void DshCheckActiveHh()
+        {
+            Household activeHh = Household.ActiveHousehold;
+            if (activeHh != sDshLastActiveHh)
+            {
+                sDshLastActiveHh = activeHh;
+                DoorGenBump(DoorShareCore.kSrcHousehold, 0);
+            }
         }
 
         // UfPlanBody, before the route's START or sync plan: the follower's class. A Sim: ordinary or the reason it is not.
@@ -107,6 +119,7 @@ namespace Ts3Fixes
                 if (on != sDoorShareOn) { sDoorShareOn = on; sDoorShareNative = false; }  // off: no note goes out from here on
                 sDoorShareNegOn = on && ShortcutOn("doorshareneg");
                 if (!on || handle == 0 || proxy == null) return;
+                DshCheckActiveHh();
                 Sim cmdSim = sim != null ? sim : who;  // a vehicle's command is its driver's
                 InteractionInstance ia = ownCheck || cmdSim == null ? null : cmdSim.CurrentInteraction;
                 bool command = ia != null && DshIsPlayerCommand(cmdSim == PlumbBob.SelectedActor || cmdSim.IsSelectable, ia.Autonomous,
@@ -241,15 +254,16 @@ namespace Ts3Fixes
                     return;
                 }
                 if (p == null || DshWhy(actor) != 0) return;
-                // strict household exemption: never emit a negative note from a household or selected Sim's ask
+                DshCheckActiveHh();
+                // strict household exemption: IsPlayerSim (never HouseholdExempt) so unknown scope counts as household and HouseholdToo=1 never lifts it
+                if (IsPlayerSim(actor)) return;
                 Household activeHh = Household.ActiveHousehold;
-                if (actor.IsSelectable || actor == PlumbBob.SelectedActor || (activeHh != null && actor.Household == activeHh)) return;
                 bool special = DshSpecial(p);
                 Door door = p as Door;
                 bool lotPure = DshLotPure(lot), worldPure = lotPure && DshWorldPure();
                 bool commonRule = door != null && DshCommonRule(door.GetType());
                 bool hiddenRoom = lot.IsRoomHidden(from) || lot.IsRoomHidden(to);
-                bool fireOnLot = lot.FireManager != null && !lot.FireManager.NoFire;
+                bool fireOnLot = lot.IsFireOnLot();
                 bool lockAnybody = false, lockNobody = false, lockActiveHh = false;
                 if (door != null)
                 {
