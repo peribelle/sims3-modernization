@@ -533,6 +533,11 @@ namespace Ts3Fixes
         [Tunable] public static bool kAlibiWalkLog = false;  // alibiwalklog: count what alibiwalk would cut (and long NPC walks by interaction), behaviour unchanged
         [Tunable] public static float kAlibiWalkMinM = 60f;  // alibiwalk: shortest planned route (m) that is cut
         [Tunable] public static float kAlibiWalkTailM = 10f;  // alibiwalk: metres of the route's last walking path the Sim still walks
+        [Tunable] public static bool kAlibiIndoor = false;  // alibiindoor (docs/873, AlibiIndoor.cs): unseen NPC indoor exit on a dormant land lot sleeps realistic walk time then places at exterior portal and replans; never household Sims
+        [Tunable] public static float kAlibiIndoorMinM = 4f;  // alibiindoor: shortest indoor distance to exterior portal (m) eligible for shortcut
+        [Tunable] public static float kAlibiIndoorWalkSpeedMps = 1.5f;  // alibiindoor: assumed indoor walk speed (m/s) for realistic walk-time sleep
+        [Tunable] public static float kAlibiIndoorMinSec = 2f;  // alibiindoor: minimum simulated walk-time sleep (1x-seconds / sim-minutes)
+        [Tunable] public static float kAlibiIndoorMaxSec = 30f;  // alibiindoor: maximum simulated walk-time sleep (1x-seconds / sim-minutes)
         [Tunable] public static float kCamSafeMarginPct = 25f;  // camsafe: the camera reach (largest of the last kCamSafeHoldS s) grown by this many percent (screen-border margin)
         [Tunable] public static float kCamSafeLeadS = 2f;  // camsafe: plus how far the camera travels in this many seconds at its smoothed speed (prediction)
         [Tunable] public static float kCamSafeSpeedMax = 150f;  // camsafe: speed cap, m/s (a jump is handled by the jump pause, not the speed)
